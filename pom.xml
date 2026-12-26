@@ -15,6 +15,7 @@
     <module>gleipnir-transport-vthread</module>
     <module>gleipnir-transport-nio</module>
     <module>gleipnir-tls</module>
+    <module>gleipnir-http</module>
     <module>gleipnir-examples</module>
     <module>gleipnir-bench</module>
   </modules>
@@ -48,6 +49,11 @@
       <dependency>
         <groupId>dev.gleipnir</groupId>
         <artifactId>gleipnir-tls</artifactId>
+        <version>${project.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>dev.gleipnir</groupId>
+        <artifactId>gleipnir-http</artifactId>
         <version>${project.version}</version>
       </dependency>
       <dependency>

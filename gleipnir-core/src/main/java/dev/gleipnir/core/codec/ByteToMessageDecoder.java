@@ -36,6 +36,12 @@ public abstract class ByteToMessageDecoder implements ChannelHandler {
     decode(ctx, in, out);
   }
 
+  /**
+   * Called once when the channel closes, after {@link #decodeLast}; lets a decoder finish a message
+   * that is delimited by the end of the stream.
+   */
+  protected void endOfStream(final ChannelContext ctx, final List<Object> out) {}
+
   @Override
   public void channelRead(final ChannelContext ctx, final Object msg) {
     if (!(msg instanceof Buffer incoming)) {
@@ -57,9 +63,14 @@ public abstract class ByteToMessageDecoder implements ChannelHandler {
 
   @Override
   public void channelInactive(final ChannelContext ctx) {
-    if (!corrupted && cumulation.isReadable()) {
+    if (!corrupted) {
       try {
-        decodeAvailable(ctx, true);
+        if (cumulation.isReadable()) {
+          decodeAvailable(ctx, true);
+        }
+        final List<Object> out = new ArrayList<>();
+        endOfStream(ctx, out);
+        flush(ctx, out);
       } finally {
         cumulation.clear();
       }

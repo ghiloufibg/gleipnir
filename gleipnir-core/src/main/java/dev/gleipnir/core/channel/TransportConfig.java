@@ -70,7 +70,7 @@ public record TransportConfig(
     private Duration allIdleTimeout = Duration.ZERO;
     private int maxConnections = Integer.MAX_VALUE;
     private boolean tcpNoDelay = true;
-    private int backlog = 128;
+    private int backlog = 1024;
     private Duration connectTimeout = Duration.ofSeconds(10);
     private BufferAllocator allocator = BufferAllocator.HEAP;
     private SocketUpgrader socketUpgrader;

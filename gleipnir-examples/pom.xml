@@ -26,5 +26,9 @@
       <groupId>dev.gleipnir</groupId>
       <artifactId>gleipnir-transport-nio</artifactId>
     </dependency>
+    <dependency>
+      <groupId>dev.gleipnir</groupId>
+      <artifactId>gleipnir-http</artifactId>
+    </dependency>
   </dependencies>
 </project>
