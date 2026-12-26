@@ -15,6 +15,7 @@
     <module>gleipnir-transport-vthread</module>
     <module>gleipnir-transport-nio</module>
     <module>gleipnir-examples</module>
+    <module>gleipnir-bench</module>
   </modules>
 
   <properties>
