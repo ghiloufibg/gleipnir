@@ -12,6 +12,8 @@
 
   <modules>
     <module>gleipnir-core</module>
+    <module>gleipnir-transport-vthread</module>
+    <module>gleipnir-examples</module>
   </modules>
 
   <properties>
@@ -28,6 +30,11 @@
       <dependency>
         <groupId>dev.gleipnir</groupId>
         <artifactId>gleipnir-core</artifactId>
+        <version>${project.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>dev.gleipnir</groupId>
+        <artifactId>gleipnir-transport-vthread</artifactId>
         <version>${project.version}</version>
       </dependency>
       <dependency>
