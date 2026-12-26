@@ -96,15 +96,16 @@ class PooledBuffersLeakTest {
       try (Socket abrupt = rawClient(kv.localAddress())) {
         abrupt.getOutputStream().write(new byte[] {50, 1, 2, 3});
       }
-      try (Socket alice = rawClient(chat.localAddress());
-          Socket bob = rawClient(chat.localAddress())) {
+      try (Socket alice = rawClient(chat.localAddress())) {
         readLine(alice);
+        final Socket bob = rawClient(chat.localAddress());
         readLine(bob);
         readLine(alice);
         writeLine(alice, "hi");
         assertThat(readLine(bob)).endsWith("hi");
         alice.getOutputStream().write(new byte[3000]);
         assertThat(closedByPeer(alice, Duration.ofSeconds(5))).isTrue();
+        bob.close();
       }
       kv.shutdown(Duration.ofSeconds(2));
       chat.shutdown(Duration.ofSeconds(2));
