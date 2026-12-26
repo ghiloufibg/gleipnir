@@ -50,6 +50,7 @@ abstract class HttpMessageDecoder extends ByteToMessageDecoder {
   private int trailerCount;
   private long remaining;
   private long bodyTotal;
+  private boolean suspended;
 
   protected HttpMessageDecoder(final HttpLimits limits) {
     this.limits = limits;
@@ -73,9 +74,17 @@ abstract class HttpMessageDecoder extends ByteToMessageDecoder {
   /** Creates the message, or returns null to drop it (interim responses). */
   protected abstract Object build(String startLine, HttpHeaders headers, byte[] body);
 
+  /**
+   * Stops parsing after the current message. Bytes that follow belong to another protocol and stay
+   * in the buffer until the decoder is removed from the pipeline, which passes them on.
+   */
+  protected final void suspend() {
+    suspended = true;
+  }
+
   @Override
   protected void decode(final ChannelContext ctx, final Buffer in, final List<Object> out) {
-    while (true) {
+    while (!suspended) {
       final boolean more =
           switch (state) {
             case START_LINE -> readStartLine(in);

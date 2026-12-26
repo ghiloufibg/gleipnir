@@ -30,8 +30,9 @@ final class HttpResponseDecoder extends HttpMessageDecoder {
     }
     status = Integer.parseInt(code);
     reason = line.length() > 13 ? line.substring(13) : "";
-    headResponse = status >= 200 && "HEAD".equals(requestMethods.peek());
-    if (status >= 200) {
+    final boolean finalResponse = status >= 200 || status == 101;
+    headResponse = finalResponse && "HEAD".equals(requestMethods.peek());
+    if (finalResponse) {
       requestMethods.poll();
     }
   }
@@ -48,8 +49,11 @@ final class HttpResponseDecoder extends HttpMessageDecoder {
 
   @Override
   protected Object build(final String startLine, final HttpHeaders headers, final byte[] body) {
-    if (status < 200) {
+    if (status < 200 && status != 101) {
       return null;
+    }
+    if (status == 101) {
+      suspend();
     }
     return new HttpResponse(status, reason, headers, body);
   }

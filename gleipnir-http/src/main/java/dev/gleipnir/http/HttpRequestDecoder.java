@@ -10,12 +10,22 @@ final class HttpRequestDecoder extends HttpMessageDecoder {
   private static final byte[] CONTINUE =
       "HTTP/1.1 100 Continue\r\n\r\n".getBytes(StandardCharsets.US_ASCII);
 
+  private final boolean stopAfterUpgrade;
   private String method;
   private String target;
   private String version;
 
   HttpRequestDecoder(final HttpLimits limits) {
+    this(limits, false);
+  }
+
+  /**
+   * @param stopAfterUpgrade stop parsing once a request carries an Upgrade header, leaving the
+   *     following bytes for the protocol being switched to
+   */
+  HttpRequestDecoder(final HttpLimits limits, final boolean stopAfterUpgrade) {
     super(limits);
+    this.stopAfterUpgrade = stopAfterUpgrade;
   }
 
   @Override
@@ -68,6 +78,9 @@ final class HttpRequestDecoder extends HttpMessageDecoder {
 
   @Override
   protected Object build(final String startLine, final HttpHeaders headers, final byte[] body) {
+    if (stopAfterUpgrade && headers.contains("Upgrade")) {
+      suspend();
+    }
     return new HttpRequest(method, target, version, headers, body);
   }
 }
