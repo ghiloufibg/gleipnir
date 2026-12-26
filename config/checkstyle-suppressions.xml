@@ -1,0 +1,9 @@
+<?xml version="1.0"?>
+<!DOCTYPE suppressions PUBLIC "-//Puppy Crawl//DTD Suppressions Xpath Experimental 1.2//EN"
+    "https://checkstyle.org/dtds/suppressions_1_2_xpath_experimental.dtd">
+<suppressions>
+  <suppress-xpath checks="MethodName" id="camelCaseMethod"
+      query="//METHOD_DEF[./MODIFIERS/ANNOTATION[./IDENT[@text='Test']]]/IDENT"/>
+  <suppress-xpath checks="MethodName" id="snakeCaseTestMethod"
+      query="//METHOD_DEF[not(./MODIFIERS/ANNOTATION[./IDENT[@text='Test']])]/IDENT"/>
+</suppressions>
