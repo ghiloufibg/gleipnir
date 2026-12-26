@@ -118,6 +118,9 @@ public abstract class AbstractChannel implements Channel {
 
   /** Delivers a user event, for example {@link ShutdownEvent}, on the channel executor. */
   public final void fireUserEventTriggered(final Object event) {
+    if (!active) {
+      return;
+    }
     run(() -> pipeline.fireUserEventTriggered(event));
   }
 

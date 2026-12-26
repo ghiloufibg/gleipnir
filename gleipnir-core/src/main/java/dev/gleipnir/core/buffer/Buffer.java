@@ -332,6 +332,15 @@ public final class Buffer {
     return this;
   }
 
+  /** Copies the remaining bytes of a NIO buffer into this buffer, consuming them. */
+  public Buffer writeBytes(final ByteBuffer source) {
+    final int length = source.remaining();
+    ensureWritable(length);
+    writableNioBuffer().put(source);
+    writerIndex += length;
+    return this;
+  }
+
   /** Writes the string and returns the number of bytes written. */
   public int writeString(final CharSequence value, final Charset charset) {
     final byte[] bytes = value.toString().getBytes(charset);

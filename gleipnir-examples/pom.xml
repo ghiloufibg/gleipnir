@@ -22,5 +22,9 @@
       <groupId>dev.gleipnir</groupId>
       <artifactId>gleipnir-transport-vthread</artifactId>
     </dependency>
+    <dependency>
+      <groupId>dev.gleipnir</groupId>
+      <artifactId>gleipnir-transport-nio</artifactId>
+    </dependency>
   </dependencies>
 </project>
