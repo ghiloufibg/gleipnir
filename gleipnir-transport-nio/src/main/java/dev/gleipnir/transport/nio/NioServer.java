@@ -27,6 +27,7 @@ final class NioServer implements Server, EventLoop.KeyHandler {
   private static final long POLL_MILLIS = 10;
 
   private final ServerSocketChannel serverSocket;
+  private final SocketAddress boundAddress;
   private final EventLoopGroup group;
   private final EventLoop acceptLoop;
   private final TransportConfig config;
@@ -50,6 +51,7 @@ final class NioServer implements Server, EventLoop.KeyHandler {
       serverSocket = ServerSocketChannel.open();
       serverSocket.configureBlocking(false);
       serverSocket.bind(address, config.backlog());
+      boundAddress = serverSocket.getLocalAddress();
     } catch (final IOException e) {
       throw new GleipnirChannelException("cannot bind " + address, e);
     }
@@ -68,11 +70,7 @@ final class NioServer implements Server, EventLoop.KeyHandler {
 
   @Override
   public SocketAddress localAddress() {
-    try {
-      return serverSocket.getLocalAddress();
-    } catch (final IOException e) {
-      throw new GleipnirChannelException("cannot read local address", e);
-    }
+    return boundAddress;
   }
 
   @Override
