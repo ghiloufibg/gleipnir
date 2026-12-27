@@ -98,8 +98,10 @@ WebSocketServer.start(transport, address, config, request -> new WebSocketListen
 ```
 
 `WebSocketConfig.defaults().withCompression(true)` turns on `permessage-deflate` (RFC 7692) on
-either side. Offers that demand a window smaller than 32 KiB for the server's output
-(`server_max_window_bits` below 15) are declined, because the JDK deflater cannot produce one.
+either side. An offer with `server_max_window_bits` below 15 is accepted: the server then
+compresses with its own small-window deflate (`SmallWindowDeflater`, greedy LZ77 with the fixed
+Huffman code), which gives a lower ratio than zlib. With 15 or no such parameter the JDK deflater
+is used.
 
 ### HTTP/2
 
@@ -206,9 +208,9 @@ stops, so the first WebSocket frames sent right behind the handshake are not mis
 - HTTP/2 handlers run on a virtual thread per request with no limit besides the 100 concurrent
   streams the server announces; response writes are serialised by a lock on the connection.
 - A peer that half-closes its sending side is treated as closed.
-- `permessage-deflate` offers with `server_max_window_bits` below 15 are declined (the JDK deflater
-  has a fixed 32 KiB window). Text in a compressed message is checked for UTF-8 after
-  decompression, not while it arrives.
+- Compression with `server_max_window_bits` below 15 uses a simple deflate encoder (fixed Huffman
+  codes, hash-chain search limited to 32 candidates), so its output is larger than zlib's. Text in a
+  compressed message is checked for UTF-8 after decompression, not while it arrives.
 - On the event-loop transports, TLS delegated tasks (certificate validation) run inline on the loop
   thread.
 - The `epoll` and `io_uring` transports have only been run on Linux x86-64 (Docker Desktop, WSL2
@@ -232,11 +234,14 @@ Both the virtual-thread and the event-loop transport ran the whole suite (groups
 |---|---|
 | 1-10 (protocol, fragmentation, UTF-8, close handling, limits) | 301 cases: 298 `OK`, 3 `INFORMATIONAL` (graded as informational by the suite), none `NON-STRICT`, none failed |
 | 12 (compression, fragmentation and limits) | 90 `OK` |
-| 13 (compression with parameters) | 90 `OK`, 36 `UNIMPLEMENTED` |
+| 13 (compression with parameters) | 126 `OK` |
 
-The 36 `UNIMPLEMENTED` cases (13.3.x and 13.5.x) offer `server_max_window_bits=9` and similar
-windows below 15, which the server declines because the JDK deflater cannot produce them; the
-close behaviour in those cases is `OK`. The suite was run in several batches because the
+Group 13 first had 36 `UNIMPLEMENTED` cases (13.3.x and 13.5.x), which offer
+`server_max_window_bits=9` and similar windows below 15 that the JDK deflater cannot produce. After
+`SmallWindowDeflater` was added, groups 12 and 13 were run again on the virtual-thread transport
+only: all 216 cases are `OK`, with close behaviour `OK`. The event-loop transport shares the same
+compression code but was not rerun against the suite. Groups 1-10 were not rerun after this change
+either; it does not touch uncompressed traffic. The suite was run in several batches because the
 Docker-to-host connection on Docker Desktop times out between batches (the server stayed healthy).
 
 ### HTTP/2 conformance (h2spec)

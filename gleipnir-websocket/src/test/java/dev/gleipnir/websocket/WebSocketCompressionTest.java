@@ -153,16 +153,20 @@ class WebSocketCompressionTest {
   }
 
   @Test
-  void a_server_window_smaller_than_the_jdk_deflater_can_produce_is_declined() {
-    assertThat(agreement("permessage-deflate; server_max_window_bits=10")).isNull();
-    assertThat(agreement("permessage-deflate; server_max_window_bits=15")).isNotNull();
+  void a_smaller_server_window_is_accepted_and_echoed() {
+    assertThat(agreement("permessage-deflate; server_max_window_bits=10").headerValue())
+        .isEqualTo("permessage-deflate; server_max_window_bits=10");
+    assertThat(agreement("permessage-deflate; server_max_window_bits=15").headerValue())
+        .isEqualTo("permessage-deflate");
+    assertThat(agreement("permessage-deflate; server_max_window_bits=7")).isNull();
+    assertThat(agreement("permessage-deflate; server_max_window_bits")).isNull();
   }
 
   @Test
   void the_first_offer_that_can_be_honoured_wins() {
     final PerMessageDeflate.Agreement chosen =
         agreement(
-            "permessage-deflate; server_max_window_bits=9, permessage-deflate; client_no_context_takeover");
+            "permessage-deflate; server_max_window_bits=7, permessage-deflate; client_no_context_takeover");
 
     assertThat(chosen.clientNoContextTakeover()).isTrue();
   }

@@ -15,9 +15,10 @@ import java.util.zip.Inflater;
  * The {@code permessage-deflate} extension of RFC 7692: negotiation of the extension header and the
  * per-connection compressor and decompressor.
  *
- * <p>The JDK deflater always uses a 32 KiB window, so an offer that demands a smaller window for
- * our output ({@code server_max_window_bits} below 15) is declined. The inflater accepts any window
- * up to 32 KiB, so the peer's window setting never matters.
+ * <p>The JDK deflater always uses a 32 KiB window. When an offer demands a smaller window for our
+ * output ({@code server_max_window_bits} below 15) the server compresses with {@link
+ * SmallWindowDeflater} instead. The inflater accepts any window up to 32 KiB, so the peer's own
+ * window setting never matters.
  */
 final class PerMessageDeflate {
 
@@ -35,17 +36,24 @@ final class PerMessageDeflate {
    * The outcome of a negotiation, from the point of view of the server: "server" and "client" name
    * the sender of the compressed messages.
    */
-  record Agreement(boolean serverNoContextTakeover, boolean clientNoContextTakeover) {
+  record Agreement(
+      boolean serverNoContextTakeover, boolean clientNoContextTakeover, int serverMaxWindowBits) {
+
+    Agreement(final boolean serverNoContextTakeover, final boolean clientNoContextTakeover) {
+      this(serverNoContextTakeover, clientNoContextTakeover, 15);
+    }
 
     /** The value of the {@code Sec-WebSocket-Extensions} response header. */
     String headerValue() {
       return NAME
           + (serverNoContextTakeover ? "; server_no_context_takeover" : "")
-          + (clientNoContextTakeover ? "; client_no_context_takeover" : "");
+          + (clientNoContextTakeover ? "; client_no_context_takeover" : "")
+          + (serverMaxWindowBits < 15 ? "; server_max_window_bits=" + serverMaxWindowBits : "");
     }
   }
 
   private final Deflater deflater = new Deflater(Deflater.DEFAULT_COMPRESSION, true);
+  private final SmallWindowDeflater smallWindow;
   private final Inflater inflater = new Inflater(true);
   private final boolean resetDeflater;
   private final boolean resetInflater;
@@ -62,6 +70,10 @@ final class PerMessageDeflate {
     this.resetInflater =
         server ? agreement.clientNoContextTakeover() : agreement.serverNoContextTakeover();
     this.maxInflatedBytes = maxInflatedBytes;
+    this.smallWindow =
+        server && agreement.serverMaxWindowBits() < 15
+            ? new SmallWindowDeflater(agreement.serverMaxWindowBits())
+            : null;
   }
 
   /**
@@ -89,6 +101,7 @@ final class PerMessageDeflate {
     final Set<String> seen = new HashSet<>();
     boolean serverNoTakeover = false;
     boolean clientNoTakeover = false;
+    int serverWindowBits = 15;
     for (int i = 1; i < parts.length; i++) {
       final String[] pair = parts[i].trim().split("=", 2);
       final String name = pair[0].trim().toLowerCase(Locale.ROOT);
@@ -110,9 +123,10 @@ final class PerMessageDeflate {
           clientNoTakeover = true;
         }
         case "server_max_window_bits" -> {
-          if (!"15".equals(value)) {
+          if (value == null || !validWindowBits(value)) {
             return null;
           }
+          serverWindowBits = Integer.parseInt(value);
         }
         default -> {
           if (value != null && !validWindowBits(value)) {
@@ -121,7 +135,7 @@ final class PerMessageDeflate {
         }
       }
     }
-    return new Agreement(serverNoTakeover, clientNoTakeover);
+    return new Agreement(serverNoTakeover, clientNoTakeover, serverWindowBits);
   }
 
   /** Client side: the extension header offered in the upgrade request. */
@@ -195,6 +209,13 @@ final class PerMessageDeflate {
   synchronized byte[] compress(final byte[] message) {
     if (closed) {
       throw new IllegalStateException("compressor closed");
+    }
+    if (smallWindow != null) {
+      final byte[] compressed = smallWindow.deflate(message);
+      if (resetDeflater) {
+        smallWindow.reset();
+      }
+      return compressed;
     }
     deflater.setInput(message);
     final ByteArrayOutputStream out = new ByteArrayOutputStream(message.length / 2 + 16);
