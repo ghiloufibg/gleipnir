@@ -1,6 +1,7 @@
 package dev.gleipnir.examples;
 
 import dev.gleipnir.core.channel.Transport;
+import dev.gleipnir.transport.epoll.EpollTransport;
 import dev.gleipnir.transport.nio.NioTransport;
 import dev.gleipnir.transport.vthread.VirtualThreadTransport;
 import java.io.IOException;
@@ -26,9 +27,13 @@ public final class Fixtures {
 
   /** Every transport under test; each parity test runs once per entry. */
   public static Stream<Arguments> transports() {
-    return Stream.of(
-        transport("virtual-thread", VirtualThreadTransport::new),
-        transport("event-loop", () -> new NioTransport(2)));
+    final Stream<Arguments> portable =
+        Stream.of(
+            transport("virtual-thread", VirtualThreadTransport::new),
+            transport("event-loop", () -> new NioTransport(2)));
+    return EpollTransport.isAvailable()
+        ? Stream.concat(portable, Stream.of(transport("epoll", () -> new EpollTransport(2))))
+        : portable;
   }
 
   private static Arguments transport(final String name, final Supplier<Transport> factory) {
