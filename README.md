@@ -278,9 +278,11 @@ What this does and does not show. The earlier Docker Desktop NAT ceiling (about 
 is gone, and every Gleipnir transport is in the same range as this Netty configuration; the `epoll`
 transport was the fastest in all three rounds. Run-to-run variance is large (the NIO server's first
 round is 35% below its others), so only differences well beyond that are meaningful. Every server
-had some rounds with 125-250 read timeouts among the 256 connections, so those are a property of
-this setup (a burst of simultaneous connects against a client sharing the CPUs), not of one server; I
-did not investigate them further. The Netty pipeline in `BenchServer` (`HttpServerCodec`,
+had some rounds with 125-250 `wrk` "timeouts" among the 256 connections. They are not slow
+requests: a repeat with `--timeout 30s` (nio, epoll, Netty, three rounds each) still reported up to
+250 while the maximum latency was 40-230 ms, and the count never exceeded the connection count. That
+is consistent with `wrk` counting requests that are still in flight when its 12 s run ends; I did not
+verify that in `wrk`'s source. The Netty pipeline in `BenchServer` (`HttpServerCodec`,
 `HttpObjectAggregator`, one handler) is not tuned, the `io_uring` transport uses only single-shot
 operations with a copy per send, and nothing here was repeated on another machine or kernel. It
 supports "the same order of magnitude as Netty on a small HTTP workload", not "faster than Netty".
