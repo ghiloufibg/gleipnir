@@ -1,0 +1,55 @@
+package dev.gleipnir.examples.websocket;
+
+import dev.gleipnir.core.channel.Server;
+import dev.gleipnir.core.channel.Transport;
+import dev.gleipnir.core.channel.TransportConfig;
+import dev.gleipnir.transport.nio.NioTransport;
+import dev.gleipnir.transport.vthread.VirtualThreadTransport;
+import dev.gleipnir.websocket.WebSocketListener;
+import dev.gleipnir.websocket.WebSocketServer;
+import dev.gleipnir.websocket.WebSocketSession;
+import java.net.InetSocketAddress;
+import java.net.SocketAddress;
+import java.time.Duration;
+
+/** Echoes every WebSocket text and binary message back. Run with {@code [port] [vthread|nio]}. */
+public final class WebSocketEchoServer {
+
+  private WebSocketEchoServer() {}
+
+  public static Server start(
+      final Transport transport, final SocketAddress address, final TransportConfig config) {
+    return WebSocketServer.start(
+        transport,
+        address,
+        config,
+        request ->
+            new WebSocketListener() {
+              @Override
+              public void onText(final WebSocketSession session, final String text) {
+                session.sendText(text);
+              }
+
+              @Override
+              public void onBinary(final WebSocketSession session, final byte[] data) {
+                session.sendBinary(data);
+              }
+            });
+  }
+
+  public static void main(final String[] args) throws InterruptedException {
+    final int port = args.length > 0 ? Integer.parseInt(args[0]) : 9001;
+    final boolean eventLoop = args.length > 1 && args[1].equals("nio");
+    final Transport transport = eventLoop ? new NioTransport() : new VirtualThreadTransport();
+    final Server server = start(transport, new InetSocketAddress(port), TransportConfig.defaults());
+    System.out.println("websocket echo on " + server.localAddress() + " via " + transport.kind());
+    Runtime.getRuntime()
+        .addShutdownHook(
+            new Thread(
+                () -> {
+                  server.shutdown(Duration.ofSeconds(2));
+                  transport.close();
+                }));
+    Thread.currentThread().join();
+  }
+}
