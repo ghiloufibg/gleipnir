@@ -25,7 +25,7 @@ final class WebSocketFrameEncoder implements ChannelHandler {
     final byte[] payload = frame.payload();
     final int lengthBytes = payload.length < 126 ? 0 : payload.length < 0x10000 ? 2 : 8;
     final Buffer out = ctx.alloc().buffer(2 + lengthBytes + (mask ? 4 : 0) + payload.length);
-    out.writeByte((frame.fin() ? 0x80 : 0) | frame.opcode());
+    out.writeByte((frame.fin() ? 0x80 : 0) | (frame.compressed() ? 0x40 : 0) | frame.opcode());
     final int maskBit = mask ? 0x80 : 0;
     if (payload.length < 126) {
       out.writeByte(maskBit | payload.length);

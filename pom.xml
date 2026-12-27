@@ -14,9 +14,11 @@
     <module>gleipnir-core</module>
     <module>gleipnir-transport-vthread</module>
     <module>gleipnir-transport-nio</module>
+    <module>gleipnir-transport-linux</module>
     <module>gleipnir-tls</module>
     <module>gleipnir-http</module>
     <module>gleipnir-websocket</module>
+    <module>gleipnir-http2</module>
     <module>gleipnir-examples</module>
     <module>gleipnir-bench</module>
   </modules>
@@ -49,6 +51,11 @@
       </dependency>
       <dependency>
         <groupId>dev.gleipnir</groupId>
+        <artifactId>gleipnir-transport-linux</artifactId>
+        <version>${project.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>dev.gleipnir</groupId>
         <artifactId>gleipnir-tls</artifactId>
         <version>${project.version}</version>
       </dependency>
@@ -60,6 +67,11 @@
       <dependency>
         <groupId>dev.gleipnir</groupId>
         <artifactId>gleipnir-websocket</artifactId>
+        <version>${project.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>dev.gleipnir</groupId>
+        <artifactId>gleipnir-http2</artifactId>
         <version>${project.version}</version>
       </dependency>
       <dependency>

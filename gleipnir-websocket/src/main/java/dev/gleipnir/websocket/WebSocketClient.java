@@ -16,6 +16,7 @@ import dev.gleipnir.http.HttpResponse;
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
 import java.time.Duration;
+import java.util.List;
 import java.util.Queue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -125,18 +126,17 @@ public final class WebSocketClient {
     @Override
     public void channelActive(final ChannelContext ctx) {
       methods.add("GET");
-      ctx.writeAndFlush(
-          new HttpRequest(
-              "GET",
-              path,
-              "HTTP/1.1",
-              HttpHeaders.of(
-                  "Host", hostHeader,
-                  "Upgrade", "websocket",
-                  "Connection", "Upgrade",
-                  "Sec-WebSocket-Key", key,
-                  "Sec-WebSocket-Version", "13"),
-              new byte[0]));
+      HttpHeaders headers =
+          HttpHeaders.of(
+              "Host", hostHeader,
+              "Upgrade", "websocket",
+              "Connection", "Upgrade",
+              "Sec-WebSocket-Key", key,
+              "Sec-WebSocket-Version", "13");
+      if (config.compression()) {
+        headers = headers.add("Sec-WebSocket-Extensions", PerMessageDeflate.clientOffer());
+      }
+      ctx.writeAndFlush(new HttpRequest("GET", path, "HTTP/1.1", headers, new byte[0]));
       ctx.fireChannelActive();
     }
 
@@ -157,13 +157,30 @@ public final class WebSocketClient {
         fail(ctx, "invalid upgrade response");
         return;
       }
+      final List<String> extensions = response.headers().getAll("Sec-WebSocket-Extensions");
+      PerMessageDeflate compression = null;
+      if (!extensions.isEmpty()) {
+        if (!config.compression()) {
+          fail(ctx, "server selected an extension that was not offered");
+          return;
+        }
+        try {
+          final PerMessageDeflate.Agreement agreement =
+              PerMessageDeflate.acceptResponse(extensions);
+          compression = new PerMessageDeflate(agreement, false, config.maxMessageBytes());
+        } catch (final IllegalArgumentException e) {
+          fail(ctx, e.getMessage());
+          return;
+        }
+      }
       final WebSocketSession session =
-          new WebSocketSession(ctx.channel(), null, config.closeTimeout());
+          new WebSocketSession(ctx.channel(), null, config.closeTimeout(), compression);
       final WebSocketConnection connection =
-          new WebSocketConnection(listener, session, config.maxMessageBytes());
+          new WebSocketConnection(listener, session, config.maxMessageBytes(), compression);
       final var pipeline = ctx.channel().pipeline();
       pipeline
-          .addAfter(this, new WebSocketFrameDecoder(false, config.maxMessageBytes()))
+          .addAfter(
+              this, new WebSocketFrameDecoder(false, config.maxMessageBytes(), compression != null))
           .addAfter(pipeline.get(WebSocketFrameDecoder.class), new WebSocketFrameEncoder(true))
           .addAfter(pipeline.get(WebSocketFrameEncoder.class), connection);
       pipeline.remove(httpDecoder);

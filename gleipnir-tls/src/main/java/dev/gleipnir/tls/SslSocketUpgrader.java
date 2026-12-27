@@ -30,15 +30,18 @@ public final class SslSocketUpgrader implements SocketUpgrader {
       final SSLSocket secure =
           (SSLSocket) context.getSocketFactory().createSocket(socket, peerHost, peerPort, true);
       secure.setUseClientMode(clientMode);
+      final SSLParameters parameters = secure.getSSLParameters();
       if (clientMode) {
-        final SSLParameters parameters = secure.getSSLParameters();
         if (options.verifyHostname()) {
           parameters.setEndpointIdentificationAlgorithm("HTTPS");
         }
-        secure.setSSLParameters(parameters);
       } else {
-        secure.setNeedClientAuth(options.requireClientAuth());
+        parameters.setNeedClientAuth(options.requireClientAuth());
       }
+      if (!options.applicationProtocols().isEmpty()) {
+        parameters.setApplicationProtocols(options.applicationProtocols().toArray(String[]::new));
+      }
+      secure.setSSLParameters(parameters);
       secure.setSoTimeout((int) options.handshakeTimeout().toMillis());
       secure.startHandshake();
       secure.setSoTimeout(0);

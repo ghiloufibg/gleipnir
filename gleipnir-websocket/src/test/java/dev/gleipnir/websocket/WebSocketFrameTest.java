@@ -63,9 +63,10 @@ class WebSocketFrameTest {
     final byte[] data = payload(length);
     final EmbeddedChannel client = new EmbeddedChannel(new WebSocketFrameDecoder(false, 1 << 20));
 
-    client.writeInbound(Buffer.copyOf(serverFrame(true, WebSocketFrame.TEXT, data)));
+    client.writeInbound(Buffer.copyOf(serverFrame(true, WebSocketFrame.BINARY, data)));
 
-    assertThat(client.readInbound()).isEqualTo(new WebSocketFrame(true, WebSocketFrame.TEXT, data));
+    assertThat(client.readInbound())
+        .isEqualTo(new WebSocketFrame(true, WebSocketFrame.BINARY, data));
   }
 
   static Stream<Integer> lengths() {
@@ -76,7 +77,7 @@ class WebSocketFrameTest {
   void every_split_of_a_frame_stream_decodes_identically() {
     final byte[] wire =
         concat(
-            clientFrame(false, WebSocketFrame.TEXT, payload(10)),
+            clientFrame(false, WebSocketFrame.BINARY, payload(10)),
             clientFrame(true, WebSocketFrame.PING, payload(5)),
             clientFrame(true, WebSocketFrame.CONTINUATION, payload(300)),
             clientFrame(true, WebSocketFrame.BINARY, payload(70_000)));

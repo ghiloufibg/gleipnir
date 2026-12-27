@@ -160,6 +160,168 @@ class WebSocketIntegrationTest {
     await(Duration.ofSeconds(5), () -> server.activeConnections() == 0);
   }
 
+  private WebSocketSession connectWith(
+      final Server server,
+      final WebSocketConfig config,
+      final BlockingQueue<String> texts,
+      final BlockingQueue<byte[]> binaries) {
+    return WebSocketClient.connect(
+        init -> transport.connect(server.localAddress(), TransportConfig.defaults(), init),
+        hostPort(server),
+        "/",
+        config,
+        new WebSocketListener() {
+          @Override
+          public void onText(final WebSocketSession s, final String text) {
+            texts.add(text);
+          }
+
+          @Override
+          public void onBinary(final WebSocketSession s, final byte[] data) {
+            binaries.add(data);
+          }
+        });
+  }
+
+  @ParameterizedTest
+  @MethodSource("dev.gleipnir.examples.Fixtures#transports")
+  void permessage_deflate_carries_text_and_binary_in_both_directions(
+      final Supplier<Transport> factory) throws Exception {
+    transport = factory.get();
+    final Server server =
+        WebSocketEchoServer.start(
+            transport,
+            ANY_PORT,
+            TransportConfig.defaults(),
+            WebSocketConfig.defaults().withCompression(true));
+    final BlockingQueue<String> texts = new LinkedBlockingQueue<>();
+    final BlockingQueue<byte[]> binaries = new LinkedBlockingQueue<>();
+    final WebSocketSession session =
+        connectWith(server, WebSocketConfig.defaults().withCompression(true), texts, binaries);
+    final String sentence = "compressible compressible compressible ".repeat(500);
+    final byte[] blob = new byte[100_000];
+    new Random(7).nextBytes(blob);
+
+    assertThat(session.isCompressed()).isTrue();
+    for (int i = 0; i < 5; i++) {
+      session.sendText(sentence + i);
+      assertThat(texts.poll(10, TimeUnit.SECONDS)).isEqualTo(sentence + i);
+    }
+    session.sendBinary(blob);
+    assertThat(binaries.poll(10, TimeUnit.SECONDS)).isEqualTo(blob);
+    session.sendText("");
+    assertThat(texts.poll(10, TimeUnit.SECONDS)).isEmpty();
+    session.sendText("héllo €uro 😀");
+    assertThat(texts.poll(10, TimeUnit.SECONDS)).isEqualTo("héllo €uro 😀");
+    session.close();
+  }
+
+  @ParameterizedTest
+  @MethodSource("dev.gleipnir.examples.Fixtures#transports")
+  void concurrent_senders_keep_the_compression_window_in_step(final Supplier<Transport> factory)
+      throws Exception {
+    transport = factory.get();
+    final Server server =
+        WebSocketEchoServer.start(
+            transport,
+            ANY_PORT,
+            TransportConfig.defaults(),
+            WebSocketConfig.defaults().withCompression(true));
+    final BlockingQueue<String> texts = new LinkedBlockingQueue<>();
+    final WebSocketSession session =
+        connectWith(
+            server,
+            WebSocketConfig.defaults().withCompression(true),
+            texts,
+            new LinkedBlockingQueue<>());
+    final int senders = 4;
+    final int perSender = 50;
+
+    final List<Thread> threads = new java.util.ArrayList<>();
+    for (int t = 0; t < senders; t++) {
+      final int id = t;
+      threads.add(
+          Thread.ofVirtual()
+              .start(
+                  () -> {
+                    for (int i = 0; i < perSender; i++) {
+                      session.sendText(("message " + id + "/" + i + " ").repeat(40));
+                    }
+                  }));
+    }
+    for (final Thread thread : threads) {
+      thread.join();
+    }
+
+    final java.util.Set<String> seen = new java.util.HashSet<>();
+    for (int i = 0; i < senders * perSender; i++) {
+      final String text = texts.poll(10, TimeUnit.SECONDS);
+      assertThat(text).isNotNull();
+      seen.add(text);
+    }
+    assertThat(seen).hasSize(senders * perSender);
+    session.close();
+  }
+
+  @ParameterizedTest
+  @MethodSource("dev.gleipnir.examples.Fixtures#transports")
+  void compression_is_used_only_when_both_sides_agree(final Supplier<Transport> factory)
+      throws Exception {
+    transport = factory.get();
+    final Server compressing =
+        WebSocketEchoServer.start(
+            transport,
+            ANY_PORT,
+            TransportConfig.defaults(),
+            WebSocketConfig.defaults().withCompression(true));
+    final Server plain = WebSocketEchoServer.start(transport, ANY_PORT, TransportConfig.defaults());
+    final BlockingQueue<String> texts = new LinkedBlockingQueue<>();
+    final BlockingQueue<byte[]> binaries = new LinkedBlockingQueue<>();
+
+    final WebSocketSession clientWithout =
+        connectWith(compressing, WebSocketConfig.defaults(), texts, binaries);
+    final WebSocketSession serverWithout =
+        connectWith(plain, WebSocketConfig.defaults().withCompression(true), texts, binaries);
+
+    assertThat(clientWithout.isCompressed()).isFalse();
+    assertThat(serverWithout.isCompressed()).isFalse();
+    serverWithout.sendText("still works");
+    assertThat(texts.poll(10, TimeUnit.SECONDS)).isEqualTo("still works");
+    clientWithout.close();
+    serverWithout.close();
+  }
+
+  @ParameterizedTest
+  @MethodSource("dev.gleipnir.examples.Fixtures#transports")
+  void a_compressed_message_that_inflates_past_the_limit_closes_with_1009(
+      final Supplier<Transport> factory) throws Exception {
+    transport = factory.get();
+    final Server server =
+        WebSocketEchoServer.start(
+            transport,
+            ANY_PORT,
+            TransportConfig.defaults(),
+            WebSocketConfig.defaults().withCompression(true).withMaxMessageBytes(100_000));
+    final AtomicReference<Integer> closeCode = new AtomicReference<>();
+    final WebSocketSession session =
+        WebSocketClient.connect(
+            init -> transport.connect(server.localAddress(), TransportConfig.defaults(), init),
+            hostPort(server),
+            "/",
+            WebSocketConfig.defaults().withCompression(true),
+            new WebSocketListener() {
+              @Override
+              public void onClose(final WebSocketSession s, final int code, final String reason) {
+                closeCode.set(code);
+              }
+            });
+
+    session.sendBinary(new byte[5_000_000]);
+
+    await(Duration.ofSeconds(10), () -> closeCode.get() != null);
+    assertThat(closeCode.get()).isEqualTo(1009);
+  }
+
   @ParameterizedTest
   @MethodSource("dev.gleipnir.examples.Fixtures#transports")
   void the_gleipnir_client_and_server_exchange_messages_and_close_cleanly(

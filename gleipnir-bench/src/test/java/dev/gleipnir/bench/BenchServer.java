@@ -5,6 +5,8 @@ import dev.gleipnir.core.channel.TransportConfig;
 import dev.gleipnir.http.HttpHeaders;
 import dev.gleipnir.http.HttpResponse;
 import dev.gleipnir.http.HttpServer;
+import dev.gleipnir.transport.linux.EpollTransport;
+import dev.gleipnir.transport.linux.IoUringTransport;
 import dev.gleipnir.transport.nio.NioTransport;
 import dev.gleipnir.transport.vthread.VirtualThreadTransport;
 import io.netty.bootstrap.ServerBootstrap;
@@ -12,6 +14,7 @@ import io.netty.buffer.Unpooled;
 import io.netty.channel.ChannelFutureListener;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInitializer;
+import io.netty.channel.ChannelOption;
 import io.netty.channel.SimpleChannelInboundHandler;
 import io.netty.channel.nio.NioEventLoopGroup;
 import io.netty.channel.socket.SocketChannel;
@@ -30,8 +33,8 @@ import java.util.Arrays;
 
 /**
  * An HTTP server answering every request with the same 1 KB body, for load tests with {@code wrk}.
- * Run with {@code <vthread|nio|netty> <port> [loopThreads]}; {@code nio} and {@code netty} use the
- * same number of event-loop threads so they can be compared.
+ * Run with {@code <vthread|nio|epoll|iouring|netty> <port> [loopThreads]}; {@code nio} and {@code
+ * netty} use the same number of event-loop threads so they can be compared.
  */
 public final class BenchServer {
 
@@ -51,6 +54,8 @@ public final class BenchServer {
     switch (kind) {
       case "vthread" -> startGleipnir(new VirtualThreadTransport(), port);
       case "nio" -> startGleipnir(new NioTransport(threads), port);
+      case "epoll" -> startGleipnir(new EpollTransport(threads), port);
+      case "iouring" -> startGleipnir(new IoUringTransport(threads), port);
       case "netty" -> startNetty(port, threads);
       default -> throw new IllegalArgumentException("unknown server " + kind);
     }
@@ -71,6 +76,7 @@ public final class BenchServer {
     new ServerBootstrap()
         .group(boss, workers)
         .channel(NioServerSocketChannel.class)
+        .option(ChannelOption.SO_BACKLOG, 1024)
         .childHandler(
             new ChannelInitializer<SocketChannel>() {
               @Override

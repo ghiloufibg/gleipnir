@@ -28,6 +28,10 @@
     </dependency>
     <dependency>
       <groupId>dev.gleipnir</groupId>
+      <artifactId>gleipnir-transport-linux</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>dev.gleipnir</groupId>
       <artifactId>gleipnir-http</artifactId>
     </dependency>
     <dependency>
