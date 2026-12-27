@@ -26,7 +26,9 @@ import java.util.Set;
  *
  * <p>A request is passed to the handler when it has been received completely, on a new virtual
  * thread, so a slow handler does not hold up other streams. The response is written as HEADERS and
- * DATA frames within the flow-control windows of the peer.
+ * DATA frames within the flow-control windows of the peer. A {@link PushPolicy} may add promised
+ * streams, and a connection that began as an HTTP/1.1 {@code Upgrade: h2c} request answers that
+ * request on stream 1.
  */
 final class Http2Connection implements ChannelHandler {
 
@@ -36,6 +38,8 @@ final class Http2Connection implements ChannelHandler {
   private static final int DEFAULT_MAX_FRAME_SIZE = 16_384;
   private static final long MAX_WINDOW = 0x7FFFFFFFL;
   private static final int MAX_CONCURRENT_STREAMS = 100;
+  private static final Set<String> UPGRADE_ONLY =
+      Set.of("connection", "upgrade", "http2-settings", "keep-alive", "proxy-connection");
   private static final Set<String> CONNECTION_SPECIFIC =
       Set.of("connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade");
 
@@ -45,6 +49,11 @@ final class Http2Connection implements ChannelHandler {
   private static final int SETTINGS_INITIAL_WINDOW_SIZE = 0x4;
   private static final int SETTINGS_MAX_FRAME_SIZE = 0x5;
   private static final int SETTINGS_MAX_HEADER_LIST_SIZE = 0x6;
+
+  /** The HTTP/1.1 request that switched the connection to HTTP/2, and its decoded settings. */
+  record Upgrade(HttpRequest request, byte[] settings) {}
+
+  private record Pushed(HttpRequest request, HttpResponse response) {}
 
   private enum State {
     OPEN,
@@ -59,6 +68,7 @@ final class Http2Connection implements ChannelHandler {
     String method;
     String path;
     String authority;
+    String scheme = "https";
     List<Header> headers = List.of();
     final ByteArrayOutputStream body = new ByteArrayOutputStream();
     long contentLength = -1;
@@ -80,11 +90,15 @@ final class Http2Connection implements ChannelHandler {
 
   private final HttpHandler handler;
   private final HttpLimits limits;
+  private final PushPolicy pushPolicy;
+  private final Upgrade upgrade;
   private final HpackDecoder hpackDecoder;
   private final HpackEncoder hpackEncoder = new HpackEncoder();
   private final Map<Integer, Stream> streams = new LinkedHashMap<>();
 
   private int lastStreamId;
+  private int nextPushId = 2;
+  private volatile boolean pushEnabled = true;
   private int remoteMaxFrameSize = DEFAULT_MAX_FRAME_SIZE;
   private long remoteInitialWindow = DEFAULT_WINDOW;
   private long connectionSendWindow = DEFAULT_WINDOW;
@@ -97,9 +111,15 @@ final class Http2Connection implements ChannelHandler {
   private boolean blockRefused;
   private final ByteArrayOutputStream block = new ByteArrayOutputStream();
 
-  Http2Connection(final HttpHandler handler, final HttpLimits limits) {
+  Http2Connection(
+      final HttpHandler handler,
+      final HttpLimits limits,
+      final PushPolicy pushPolicy,
+      final Upgrade upgrade) {
     this.handler = handler;
     this.limits = limits;
+    this.pushPolicy = pushPolicy;
+    this.upgrade = upgrade;
     this.hpackDecoder = new HpackDecoder(4096, limits.maxHeaderBytes());
   }
 
@@ -110,6 +130,41 @@ final class Http2Connection implements ChannelHandler {
     settings.putShort((short) SETTINGS_MAX_HEADER_LIST_SIZE).putInt(limits.maxHeaderBytes());
     send(ctx, Http2Frame.SETTINGS, 0, 0, settings.array());
     ctx.flush();
+    if (upgrade != null) {
+      startUpgraded(ctx);
+    }
+  }
+
+  /** The request of an h2c upgrade becomes stream 1, already half-closed on the client side. */
+  private synchronized void startUpgraded(final ChannelContext ctx) {
+    try {
+      applySettings(upgrade.settings());
+      final HttpRequest request = upgrade.request();
+      final Stream stream = new Stream(1, remoteInitialWindow);
+      stream.state = State.HALF_CLOSED_REMOTE;
+      stream.method = request.method();
+      stream.path = request.target();
+      stream.authority = request.headers().get("Host");
+      stream.scheme = "http";
+      final List<Header> regular = new ArrayList<>();
+      for (final Header header : request.headers().entries()) {
+        final String name = header.name().toLowerCase(Locale.ROOT);
+        if (!UPGRADE_ONLY.contains(name) && !name.equals("transfer-encoding")) {
+          regular.add(new Header(name, header.value()));
+        }
+      }
+      stream.headers = regular;
+      stream.headersSeen = true;
+      stream.body.writeBytes(request.body());
+      stream.received = request.body().length;
+      lastStreamId = 1;
+      streams.put(1, stream);
+      finishRequest(ctx, stream);
+    } catch (final Http2Exception e) {
+      fail(ctx, e);
+    } finally {
+      ctx.flush();
+    }
   }
 
   @Override
@@ -210,7 +265,7 @@ final class Http2Connection implements ChannelHandler {
       to = payload.length - padding;
     }
     final Stream stream = streams.get(id);
-    if (stream == null && (id > lastStreamId || (id & 1) == 0)) {
+    if (stream == null && isIdle(id)) {
       throw connectionError(Http2Exception.PROTOCOL_ERROR, "DATA on an idle stream");
     }
     connectionRecvWindow -= payload.length;
@@ -362,7 +417,7 @@ final class Http2Connection implements ChannelHandler {
           case ":method" -> stream.method = value;
           case ":path" -> stream.path = value;
           case ":authority" -> stream.authority = value;
-          case ":scheme" -> {}
+          case ":scheme" -> stream.scheme = value;
           default -> throw malformed(stream, "unknown pseudo-header " + name);
         }
         continue;
@@ -476,9 +531,11 @@ final class Http2Connection implements ChannelHandler {
                 response = HttpResponse.text(500, "internal server error");
               }
               final HttpResponse result = response;
+              final List<Pushed> pushes = collectPushes(stream, request, result);
               ctx.channel()
                   .executor()
-                  .execute(() -> deliver(ctx, stream, result, request.method().equals("HEAD")));
+                  .execute(
+                      () -> deliver(ctx, stream, result, request.method().equals("HEAD"), pushes));
             });
   }
 
@@ -486,13 +543,18 @@ final class Http2Connection implements ChannelHandler {
       final ChannelContext ctx,
       final Stream stream,
       final HttpResponse response,
-      final boolean headOnly) {
+      final boolean headOnly,
+      final List<Pushed> pushes) {
     stream.handling = false;
     if (goAwaySent || !ctx.channel().isActive() || streams.get(stream.id) != stream) {
       return;
     }
     try {
+      final List<Stream> promised = promise(ctx, stream, pushes);
       sendResponse(ctx, stream, response, headOnly);
+      for (int i = 0; i < promised.size(); i++) {
+        sendResponse(ctx, promised.get(i), pushes.get(i).response(), false);
+      }
     } catch (final Http2Exception e) {
       fail(ctx, e);
     } finally {
@@ -529,6 +591,89 @@ final class Http2Connection implements ChannelHandler {
     stream.pending = body;
     stream.pendingOffset = 0;
     pump(ctx, stream);
+  }
+
+  /** Runs the push policy and the handler for each resource; called off the connection thread. */
+  private List<Pushed> collectPushes(
+      final Stream stream, final HttpRequest request, final HttpResponse response) {
+    if (pushPolicy == null || !pushEnabled || !request.method().equals("GET")) {
+      return List.of();
+    }
+    final String authority =
+        stream.authority != null ? stream.authority : request.headers().get("Host");
+    if (authority == null) {
+      return List.of();
+    }
+    final List<Pushed> pushed = new ArrayList<>();
+    try {
+      for (final String path : pushPolicy.pushesFor(request, response)) {
+        if (pushed.size() == PushPolicy.MAX_PUSHES) {
+          break;
+        }
+        if (!path.startsWith("/")) {
+          continue;
+        }
+        final HttpRequest promisedRequest =
+            new HttpRequest(
+                "GET",
+                path,
+                "HTTP/2.0",
+                new HttpHeaders(List.of(new Header("host", authority))),
+                new byte[0]);
+        pushed.add(new Pushed(promisedRequest, handler.handle(promisedRequest)));
+      }
+    } catch (final RuntimeException e) {
+      LOG.log(System.Logger.Level.WARNING, "push failed for " + request, e);
+    }
+    return pushed;
+  }
+
+  /** Sends a PUSH_PROMISE on the parent stream for each push and opens the promised streams. */
+  private List<Stream> promise(
+      final ChannelContext ctx, final Stream parent, final List<Pushed> pushes) {
+    final List<Stream> promised = new ArrayList<>();
+    for (final Pushed push : pushes) {
+      final Stream stream = new Stream(nextPushId, remoteInitialWindow);
+      nextPushId += 2;
+      stream.state = State.HALF_CLOSED_REMOTE;
+      streams.put(stream.id, stream);
+      promised.add(stream);
+      final List<Header> fields = new ArrayList<>();
+      fields.add(new Header(":method", "GET"));
+      fields.add(new Header(":scheme", parent.scheme));
+      fields.add(new Header(":authority", push.request().headers().get("host")));
+      fields.add(new Header(":path", push.request().target()));
+      writePushPromise(ctx, parent.id, stream.id, hpackEncoder.encode(fields));
+    }
+    return promised;
+  }
+
+  private void writePushPromise(
+      final ChannelContext ctx, final int parentId, final int promisedId, final byte[] encoded) {
+    int offset = 0;
+    boolean first = true;
+    do {
+      final int room = first ? remoteMaxFrameSize - 4 : remoteMaxFrameSize;
+      final int length = Math.min(room, encoded.length - offset);
+      final boolean last = offset + length >= encoded.length;
+      final ByteBuffer payload = ByteBuffer.allocate((first ? 4 : 0) + length);
+      if (first) {
+        payload.putInt(promisedId);
+      }
+      payload.put(encoded, offset, length);
+      send(
+          ctx,
+          first ? Http2Frame.PUSH_PROMISE : Http2Frame.CONTINUATION,
+          last ? Http2Frame.FLAG_END_HEADERS : 0,
+          parentId,
+          payload.array());
+      offset += length;
+      first = false;
+    } while (offset < encoded.length);
+  }
+
+  private boolean isIdle(final int id) {
+    return (id & 1) == 1 ? id > lastStreamId : id >= nextPushId;
   }
 
   private void writeHeaderBlock(
@@ -609,7 +754,7 @@ final class Http2Connection implements ChannelHandler {
     if (frame.payload().length != 4) {
       throw connectionError(Http2Exception.FRAME_SIZE_ERROR, "RST_STREAM length");
     }
-    if (!streams.containsKey(id) && (id > lastStreamId || (id & 1) == 0)) {
+    if (!streams.containsKey(id) && isIdle(id)) {
       throw connectionError(Http2Exception.PROTOCOL_ERROR, "RST_STREAM on an idle stream");
     }
     streams.remove(id);
@@ -626,6 +771,12 @@ final class Http2Connection implements ChannelHandler {
       }
       return;
     }
+    applySettings(payload);
+    send(ctx, Http2Frame.SETTINGS, Http2Frame.FLAG_ACK, 0, new byte[0]);
+    pumpAll(ctx);
+  }
+
+  private void applySettings(final byte[] payload) {
     if (payload.length % 6 != 0) {
       throw connectionError(Http2Exception.FRAME_SIZE_ERROR, "SETTINGS length");
     }
@@ -638,6 +789,7 @@ final class Http2Connection implements ChannelHandler {
           if (value > 1) {
             throw connectionError(Http2Exception.PROTOCOL_ERROR, "ENABLE_PUSH out of range");
           }
+          pushEnabled = value == 1;
         }
         case SETTINGS_INITIAL_WINDOW_SIZE -> {
           if (value > MAX_WINDOW) {
@@ -666,8 +818,6 @@ final class Http2Connection implements ChannelHandler {
         }
       }
     }
-    send(ctx, Http2Frame.SETTINGS, Http2Frame.FLAG_ACK, 0, new byte[0]);
-    pumpAll(ctx);
   }
 
   private void handlePing(final ChannelContext ctx, final Http2Frame frame) {
@@ -710,7 +860,7 @@ final class Http2Connection implements ChannelHandler {
     } else {
       final Stream stream = streams.get(id);
       if (stream == null) {
-        if (id > lastStreamId || (id & 1) == 0) {
+        if (isIdle(id)) {
           throw connectionError(Http2Exception.PROTOCOL_ERROR, "WINDOW_UPDATE on an idle stream");
         }
         return;

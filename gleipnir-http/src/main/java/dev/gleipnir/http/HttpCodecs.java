@@ -24,6 +24,15 @@ public final class HttpCodecs {
     return new HttpRequestDecoder(limits, true);
   }
 
+  /**
+   * The handler that passes each decoded request to {@code handler} and writes the response, with
+   * keep-alive and error handling as in {@link HttpServer}. Lets other servers put a handler of
+   * their own in front of it.
+   */
+  public static ChannelHandler requestHandler(final HttpHandler handler) {
+    return new HttpServer.ServerHandler(handler);
+  }
+
   /** Encodes {@link HttpResponse}s. */
   public static ChannelHandler responseEncoder() {
     return HttpEncoding.responseEncoder();

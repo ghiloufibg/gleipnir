@@ -49,7 +49,7 @@ public final class HttpServer {
             .addLast(new ServerHandler(handler));
   }
 
-  private static final class ServerHandler implements ChannelHandler {
+  static final class ServerHandler implements ChannelHandler {
     private final HttpHandler handler;
 
     ServerHandler(final HttpHandler handler) {
