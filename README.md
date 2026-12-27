@@ -16,6 +16,81 @@ needs.
 | Handler code | asynchronous, reference counting, futures | plain blocking style by default, reference counting opt-in |
 | Stack traces | asynchronous | normal ones on the default transport |
 
+## Getting started
+
+Gleipnir is not published to a Maven repository. Clone it, install it into your local repository,
+and depend on the modules you need (all share the group id and version of the root `pom.xml`):
+
+```
+git clone https://github.com/ghiloufibg/gleipnir.git
+cd gleipnir
+mvn install -DskipTests
+```
+
+Run an example server (the HTTP file server serves a directory; arguments are root, port and
+optionally `nio` for the event-loop transport):
+
+```
+mvn -q -pl gleipnir-examples dependency:build-classpath -Dmdep.outputFile=cp.txt
+java -cp "gleipnir-examples/target/classes:$(cat cp.txt)" \
+    dev.gleipnir.examples.http.HttpFileServer . 8080
+curl -i http://localhost:8080/README.md
+```
+
+On Windows use `;` instead of `:` in the classpath. The other mains are
+`dev.gleipnir.examples.websocket.WebSocketEchoServer` (port, `nio`, `deflate`) and
+`dev.gleipnir.examples.udp.UdpEchoServer` (port, `nio`).
+
+### Example: a line-based chat-style protocol
+
+A protocol is a pipeline: framing, then decoding to messages, then your logic. This server
+answers each line with its upper-case form; the client side uses the same pipeline.
+
+```java
+Transport transport = new VirtualThreadTransport();
+
+Server server = transport.bind(new InetSocketAddress(7000), TransportConfig.defaults(),
+    channel -> channel.pipeline()
+        .addLast(DelimiterFrameDecoder.lines(1024))   // split the byte stream into lines
+        .addLast(new StringDecoder())                 // frame -> String
+        .addLast(new StringEncoder())                 // String -> bytes
+        .addLast(new ChannelHandler() {
+          @Override
+          public void channelRead(ChannelContext ctx, Object msg) {
+            ctx.writeAndFlush(((String) msg).toUpperCase() + "\n");
+          }
+        }));
+
+// ... later
+server.close();
+```
+
+`nc localhost 7000` then works as a client. For a binary protocol see
+`gleipnir-examples/.../kv`: length-prefixed frames, sealed request and response types, and a
+`KeyValueClient`. The same handlers run on every transport, so they can be unit-tested without a
+socket using `EmbeddedChannel` and `FragmentationHarness` from `gleipnir-core`'s `testing` package.
+
+### Example: HTTP/1.1 and HTTP/2 on one port, with TLS
+
+```java
+HttpHandler handler = request -> switch (request.path()) {
+  case "/" -> HttpResponse.text(200, "hello");
+  default -> HttpResponse.text(404, "not found");
+};
+
+// cleartext, HTTP/1.1 and HTTP/2 (prior knowledge or h2c upgrade)
+Http2Server.start(transport, new InetSocketAddress(8080), TransportConfig.defaults(), handler);
+
+// TLS with ALPN: h2 or http/1.1 chosen by the client
+Tls.bind(transport, sslContext,
+    TlsOptions.defaults().withApplicationProtocols("h2", "http/1.1"),
+    new InetSocketAddress(8443), TransportConfig.defaults(),
+    Http2Server.initializer(HttpLimits.defaults(), handler));
+```
+
+`gleipnir-tls/src/test` and `gleipnir-http2/src/test` contain complete working setups, including
+how the tests build an `SSLContext` from a self-signed keystore.
+
 ## One handler API, two transports
 
 ```java
