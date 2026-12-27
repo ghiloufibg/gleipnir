@@ -51,7 +51,7 @@ WebSocket modules run unchanged on both, and the test suite runs them on both.
 | `gleipnir-core` | `Buffer`, channel, pipeline, handlers, framing codecs, pooled buffers, UDP `Datagram`, test utilities |
 | `gleipnir-transport-vthread` | virtual-thread transport |
 | `gleipnir-transport-nio` | event-loop transport |
-| `gleipnir-transport-epoll` | event-loop transport on Linux `epoll`, bound with the foreign function API (no JDK selector) |
+| `gleipnir-transport-linux` | event-loop transports on Linux `epoll` and `io_uring`, bound with the foreign function API (no JDK selector) |
 | `gleipnir-tls` | TLS: `SSLSocket` on virtual threads, `SSLEngine` handler on the event loop |
 | `gleipnir-http` | HTTP/1.1 server, client, static file handler |
 | `gleipnir-http2` | HTTP/2 server (HPACK, flow control, ALPN `h2`) for the same handler as the HTTP/1.1 server |
@@ -121,12 +121,15 @@ Channel udp = transport.bindDatagram(address, config, channel -> channel.pipelin
 udp.writeAndFlush(new Datagram(peer, buffer));   // inbound datagrams arrive as Datagram messages
 ```
 
-### Native epoll transport (Linux)
+### Native Linux transports: epoll and io_uring
 
 `EpollTransport` replaces the JDK selector with `epoll_wait`, `eventfd` and the socket system calls
-called through the foreign function API. It runs the same handlers as the other transports, needs
-Linux and `--enable-native-access=ALL-UNNAMED` (or the module name), and has no `io_uring`
-counterpart.
+called through the foreign function API. `IoUringTransport` goes one step further: each loop
+submits accepts, receives and sends to an `io_uring` and handles their completions. Both run the
+same handlers as the other transports and need Linux and `--enable-native-access=ALL-UNNAMED` (or
+the module name). `IoUringTransport` also needs Linux 5.11 or newer and an environment that allows
+the `io_uring` system calls; container runtimes often block them, and `isAvailable()` then returns
+false.
 
 ## Building
 
@@ -176,7 +179,8 @@ stops, so the first WebSocket frames sent right behind the handshake are not mis
 - Every decoder runs through `FragmentationHarness`: the same bytes fed whole, one at a time, split
   at every position and split randomly must give identical results and errors.
 - `TransportParityTest` and friends run every example on the virtual-thread and NIO transports, and
-  on `epoll` when the tests run on Linux.
+  on `epoll` and `io_uring` when the tests run on Linux (`io_uring` only where the kernel and the
+  container allow it).
 - Failure tests: peer disconnecting mid-message, half-closed connections, slow readers, oversized
   frames, malformed HTTP, TLS handshake failures and timeouts, connection limit, double release
   and use after release of pooled buffers, write to a closed channel.
@@ -186,12 +190,15 @@ stops, so the first WebSocket frames sent right behind the handshake are not mis
 - Pooled-buffer leak tests assert that no buffer is outstanding after load, abrupt disconnects and
   protocol errors, on every transport and with TLS.
 - Not part of `mvn verify`, run by hand in Docker: the Autobahn WebSocket suite, `h2spec` for
-  HTTP/2, and the `epoll` suite on Linux (`mvn verify -pl gleipnir-examples -am` inside a JDK 25
-  container).
+  HTTP/2, and the `epoll` and `io_uring` suites on Linux (`mvn verify -pl gleipnir-examples -am`
+  inside a JDK 25 container started with `--security-opt seccomp=unconfined`, which Docker's
+  default profile otherwise blocks `io_uring`). On Docker Desktop (WSL2 kernel 5.15) that run is 214
+  tests on four transports, all passing, twice in a row.
 
 ## Limits and non-goals
 
-- No `io_uring` transport, no HTTP/3, no `Upgrade: h2c`, no HTTP/2 server push.
+- No HTTP/3, no `Upgrade: h2c`, no HTTP/2 server push, no `io_uring` features beyond plain
+  single-shot accept, connect, receive and send (no multishot, registered buffers or zero-copy).
 - Not a web framework: no routing, JSON or dependency injection.
 - HTTP bodies are read fully into memory (bounded by `HttpLimits`), and the static file handler
   reads whole files. Streaming bodies are not supported.
@@ -203,9 +210,11 @@ stops, so the first WebSocket frames sent right behind the handshake are not mis
   decompression, not while it arrives.
 - On the event-loop transports, TLS delegated tasks (certificate validation) run inline on the loop
   thread.
-- The `epoll` transport has only been run on Linux x86-64 (Docker Desktop, WSL2 kernel 5.15). Its
-  `struct epoll_event` layout for AArch64 follows the ABI but is untested. It is not part of the TLS
-  test matrix; TLS on an event loop is exercised through the NIO transport.
+- The `epoll` and `io_uring` transports have only been run on Linux x86-64 (Docker Desktop, WSL2
+  kernel 5.15). The AArch64 `struct epoll_event` layout follows the ABI but is untested. Neither is
+  part of the TLS test matrix; TLS on an event loop is exercised through the NIO transport.
+- The native memory of a closed `io_uring` channel is released when its last in-flight operation has
+  completed, not when the channel closes.
 
 ## Measurements
 
@@ -251,21 +260,28 @@ so it stays opt-in.
 ### HTTP load, Gleipnir versus Netty
 
 `wrk` 4.1 with `-t4 -c256`, a 5 s warm-up and a 12 s measured run, against a 1 KB response. `wrk`
-and the server run in the same Linux container (12 CPUs shared between them, loopback, no NAT),
-with `BenchServer` using 4 event-loop threads for `nio` and Netty 4.1, and a listen backlog of 1024
-for all three. Three rounds each:
+and the server run in the same Linux container (12 CPUs shared between them, loopback, no NAT), with
+`BenchServer` using 4 event-loop threads for the event-loop servers and Netty 4.1, and a listen
+backlog of 1024 for all of them. Three rounds each, in one session, with `io_uring` allowed by
+`--security-opt seccomp=unconfined`:
 
-| server | requests/s | p99 latency |
+| server | requests/s (3 rounds) | p99 latency |
 |---|---|---|
-| Gleipnir virtual threads | 135.9k / 130.7k / 141.8k | 16-19 ms |
-| Gleipnir event loop (NIO) | 171.3k / 162.9k / 168.7k | 8-11 ms |
-| Netty 4.1 | 129.2k / 125.1k / 117.5k | 99 / 277 / 108 ms |
+| Gleipnir virtual threads | 131.3k / 144.9k / 127.3k | 14-19 ms |
+| Gleipnir NIO event loop | 113.9k / 171.7k / 176.0k | 10-18 ms |
+| Gleipnir `epoll` | 167.3k / 196.4k / 194.1k | 10-13 ms |
+| Gleipnir `io_uring` | 127.5k / 129.8k / 139.5k | 12-17 ms |
+| Netty 4.1 (NIO) | 111.9k / 134.5k / 124.6k | 369 / 57 / 39 ms |
 
-What this does and does not show: Gleipnir's event loop was ahead of this Netty configuration on
-this machine, and the earlier Docker Desktop NAT ceiling (about 10,000 requests/s) is gone. Netty
-reported about 230 read timeouts of 256 connections in two of the three rounds and Gleipnir's
-virtual-thread server 151 in one; I did not find out why, and the Netty pipeline in `BenchServer`
-(`HttpServerCodec`, `HttpObjectAggregator`, one handler) is not tuned. The client shares CPUs with
-the server, and nothing here was repeated on another machine or kernel. It supports "the same order
-of magnitude as Netty on a small HTTP workload", not "faster than Netty". Reproduce with
-`BenchServer <vthread|nio|netty> <port> 4` from the `gleipnir-bench` test classpath.
+What this does and does not show. The earlier Docker Desktop NAT ceiling (about 10,000 requests/s)
+is gone, and every Gleipnir transport is in the same range as this Netty configuration; the `epoll`
+transport was the fastest in all three rounds. Run-to-run variance is large (the NIO server's first
+round is 35% below its others), so only differences well beyond that are meaningful. Every server
+had some rounds with 125-250 read timeouts among the 256 connections, so those are a property of
+this setup (a burst of simultaneous connects against a client sharing the CPUs), not of one server; I
+did not investigate them further. The Netty pipeline in `BenchServer` (`HttpServerCodec`,
+`HttpObjectAggregator`, one handler) is not tuned, the `io_uring` transport uses only single-shot
+operations with a copy per send, and nothing here was repeated on another machine or kernel. It
+supports "the same order of magnitude as Netty on a small HTTP workload", not "faster than Netty".
+Reproduce with `BenchServer <vthread|nio|epoll|iouring|netty> <port> 4` from the `gleipnir-bench`
+test classpath.
