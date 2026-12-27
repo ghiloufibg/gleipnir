@@ -48,12 +48,14 @@ WebSocket modules run unchanged on both, and the test suite runs them on both.
 
 | Module | Contents |
 |---|---|
-| `gleipnir-core` | `Buffer`, channel, pipeline, handlers, framing codecs, pooled buffers, test utilities |
+| `gleipnir-core` | `Buffer`, channel, pipeline, handlers, framing codecs, pooled buffers, UDP `Datagram`, test utilities |
 | `gleipnir-transport-vthread` | virtual-thread transport |
 | `gleipnir-transport-nio` | event-loop transport |
+| `gleipnir-transport-epoll` | event-loop transport on Linux `epoll`, bound with the foreign function API (no JDK selector) |
 | `gleipnir-tls` | TLS: `SSLSocket` on virtual threads, `SSLEngine` handler on the event loop |
 | `gleipnir-http` | HTTP/1.1 server, client, static file handler |
-| `gleipnir-websocket` | RFC 6455 server and client |
+| `gleipnir-http2` | HTTP/2 server (HPACK, flow control, ALPN `h2`) for the same handler as the HTTP/1.1 server |
+| `gleipnir-websocket` | RFC 6455 server and client, optional `permessage-deflate` |
 | `gleipnir-examples` | echo, chat, key-value protocol, HTTP file server, WebSocket echo, and the cross-transport tests |
 | `gleipnir-bench` | JMH benchmarks and a Gleipnir-versus-Netty HTTP server for `wrk` |
 
@@ -94,6 +96,37 @@ WebSocketServer.start(transport, address, config, request -> new WebSocketListen
   }
 });
 ```
+
+`WebSocketConfig.defaults().withCompression(true)` turns on `permessage-deflate` (RFC 7692) on
+either side. Offers that demand a window smaller than 32 KiB for the server's output
+(`server_max_window_bits` below 15) are declined, because the JDK deflater cannot produce one.
+
+### HTTP/2
+
+```java
+Http2Server.start(transport, address, config, request -> HttpResponse.text(200, "hello"));
+```
+
+The same `HttpHandler` serves HTTP/1.1 and HTTP/2; a connection is recognised by its first bytes
+(the HTTP/2 client preface), so one port speaks both. Over TLS, configure
+`TlsOptions.defaults().withApplicationProtocols("h2", "http/1.1")` and pass
+`Http2Server.initializer(...)` to `Tls.bind`. `Http2Server.http2OnlyInitializer(...)` rejects
+anything else with GOAWAY. Requests of one connection are handled one at a time, there is no server
+push, and `Upgrade: h2c` is not supported.
+
+### UDP
+
+```java
+Channel udp = transport.bindDatagram(address, config, channel -> channel.pipeline().addLast(handler));
+udp.writeAndFlush(new Datagram(peer, buffer));   // inbound datagrams arrive as Datagram messages
+```
+
+### Native epoll transport (Linux)
+
+`EpollTransport` replaces the JDK selector with `epoll_wait`, `eventfd` and the socket system calls
+called through the foreign function API. It runs the same handlers as the other transports, needs
+Linux and `--enable-native-access=ALL-UNNAMED` (or the module name), and has no `io_uring`
+counterpart.
 
 ## Building
 
@@ -142,42 +175,64 @@ stops, so the first WebSocket frames sent right behind the handshake are not mis
 
 - Every decoder runs through `FragmentationHarness`: the same bytes fed whole, one at a time, split
   at every position and split randomly must give identical results and errors.
-- `TransportParityTest` and friends run every example on both transports.
+- `TransportParityTest` and friends run every example on the virtual-thread and NIO transports, and
+  on `epoll` when the tests run on Linux.
 - Failure tests: peer disconnecting mid-message, half-closed connections, slow readers, oversized
   frames, malformed HTTP, TLS handshake failures and timeouts, connection limit, double release
   and use after release of pooled buffers, write to a closed channel.
-- Interop: JDK `HttpClient`, `HttpServer`, `HttpsURLConnection`, `SSLSocket`/`SSLServerSocket`
-  and `java.net.http.WebSocket` against Gleipnir in both directions.
+- Interop: JDK `HttpClient` (HTTP/1.1 and HTTP/2 with ALPN), `HttpServer`, `HttpsURLConnection`,
+  `SSLSocket`/`SSLServerSocket`, `java.net.http.WebSocket` and `DatagramSocket` against Gleipnir.
+- HPACK is checked against the examples of RFC 7541 appendix C.
 - Pooled-buffer leak tests assert that no buffer is outstanding after load, abrupt disconnects and
-  protocol errors, on both transports and with TLS.
+  protocol errors, on every transport and with TLS.
+- Not part of `mvn verify`, run by hand in Docker: the Autobahn WebSocket suite, `h2spec` for
+  HTTP/2, and the `epoll` suite on Linux (`mvn verify -pl gleipnir-examples -am` inside a JDK 25
+  container).
 
 ## Limits and non-goals
 
-- No HTTP/2, no WebSocket `permessage-deflate` (the Autobahn compression groups 12 and 13 are not
-  run), no UDP, no native transports (`epoll`, `io_uring`).
+- No `io_uring` transport, no HTTP/3, no `Upgrade: h2c`, no HTTP/2 server push.
 - Not a web framework: no routing, JSON or dependency injection.
 - HTTP bodies are read fully into memory (bounded by `HttpLimits`), and the static file handler
   reads whole files. Streaming bodies are not supported.
+- HTTP/2 requests of one connection are handled one at a time on the connection's thread, so one
+  slow handler delays the other streams of that connection.
 - A peer that half-closes its sending side is treated as closed.
-- WebSocket frame payloads are validated when the whole frame has arrived, not byte by byte inside
-  one frame (see the two non-strict Autobahn results below).
-- On the event-loop transport, TLS delegated tasks (certificate validation) run inline on the loop
+- `permessage-deflate` offers with `server_max_window_bits` below 15 are declined (the JDK deflater
+  has a fixed 32 KiB window). Text in a compressed message is checked for UTF-8 after
+  decompression, not while it arrives.
+- On the event-loop transports, TLS delegated tasks (certificate validation) run inline on the loop
   thread.
+- The `epoll` transport has only been run on Linux x86-64 (Docker Desktop, WSL2 kernel 5.15). Its
+  `struct epoll_event` layout for AArch64 follows the ABI but is untested. It is not part of the TLS
+  test matrix; TLS on an event loop is exercised through the NIO transport.
 
 ## Measurements
 
-All numbers come from one Windows 10 machine (12 logical cores, JDK 25) and are single runs, so
-treat differences under about 20% as noise.
+All numbers come from one Windows 10 machine (12 logical cores, JDK 25), with Linux runs in Docker
+Desktop (WSL2, kernel 5.15). They are single runs unless stated, so treat differences under about
+20% as noise.
 
-### Autobahn WebSocket suite (virtual-thread transport, groups 1-10)
+### Autobahn WebSocket suite
 
-301 cases ran against the WebSocket echo server: 299 `OK`, 2 `NON-STRICT` (6.4.3 and 6.4.4), no
-failures. Groups 12 and 13 (`permessage-deflate`) are not implemented and were excluded. The two
-non-strict cases send invalid UTF-8 split across chops of one frame; Gleipnir rejects the message
-with 1007 only once the frame is complete, where the suite prefers an immediate failure. The suite
-was run in several batches because the Docker-to-host connection on Docker Desktop timed out
-between batches (the server stayed healthy). The event-loop transport is covered by the same
-protocol tests in `WebSocketIntegrationTest` but was not run through Autobahn.
+Both the virtual-thread and the event-loop transport ran the whole suite (groups 1-13, with
+`permessage-deflate` enabled on the server) against the WebSocket echo server. Each transport:
+
+| groups | result |
+|---|---|
+| 1-10 (protocol, fragmentation, UTF-8, close handling, limits) | 301 cases: 298 `OK`, 3 `INFORMATIONAL` (graded as informational by the suite), none `NON-STRICT`, none failed |
+| 12 (compression, fragmentation and limits) | 90 `OK` |
+| 13 (compression with parameters) | 90 `OK`, 36 `UNIMPLEMENTED` |
+
+The 36 `UNIMPLEMENTED` cases (13.3.x and 13.5.x) offer `server_max_window_bits=9` and similar
+windows below 15, which the server declines because the JDK deflater cannot produce them; the
+close behaviour in those cases is `OK`. The suite was run in several batches because the
+Docker-to-host connection on Docker Desktop times out between batches (the server stayed healthy).
+
+### HTTP/2 conformance (h2spec)
+
+`h2spec` 2.x in strict mode against the HTTP/2-only server: 147 of 147 tests pass on the
+virtual-thread transport and on the NIO event-loop transport.
 
 ### Allocation and echo latency (JMH, `gleipnir-bench`)
 
@@ -195,17 +250,22 @@ so it stays opt-in.
 
 ### HTTP load, Gleipnir versus Netty
 
-`wrk -t4 -c256 -d12s` against a 1 KB response, with `wrk` in Docker and the servers on the host
-(`BenchServer`, 4 event-loop threads for `nio` and Netty 4.1):
+`wrk` 4.1 with `-t4 -c256`, a 5 s warm-up and a 12 s measured run, against a 1 KB response. `wrk`
+and the server run in the same Linux container (12 CPUs shared between them, loopback, no NAT),
+with `BenchServer` using 4 event-loop threads for `nio` and Netty 4.1, and a listen backlog of 1024
+for all three. Three rounds each:
 
-| server | requests/s (2 runs) | p99 latency |
+| server | requests/s | p99 latency |
 |---|---|---|
-| Gleipnir virtual threads | 10,510 / 9,852 | 55 / 51 ms |
-| Gleipnir event loop | 11,732 / 10,214 | 48 / 50 ms |
-| Netty 4.1 | 9,254 / 10,729 | 85 / 51 ms |
+| Gleipnir virtual threads | 135.9k / 130.7k / 141.8k | 16-19 ms |
+| Gleipnir event loop (NIO) | 171.3k / 162.9k / 168.7k | 8-11 ms |
+| Netty 4.1 | 129.2k / 125.1k / 117.5k | 99 / 277 / 108 ms |
 
-All three sit at about 10,000 requests/s, which is the throughput ceiling of the Docker Desktop
-network path, not of the servers. **This test does not separate them**, and it does not support any
-claim that Gleipnir matches Netty's throughput. A meaningful comparison needs `wrk` on a separate
-machine or on Linux without the Docker NAT. Reproduce with `BenchServer <vthread|nio|netty> <port>
-4` from the `gleipnir-bench` test classpath.
+What this does and does not show: Gleipnir's event loop was ahead of this Netty configuration on
+this machine, and the earlier Docker Desktop NAT ceiling (about 10,000 requests/s) is gone. Netty
+reported about 230 read timeouts of 256 connections in two of the three rounds and Gleipnir's
+virtual-thread server 151 in one; I did not find out why, and the Netty pipeline in `BenchServer`
+(`HttpServerCodec`, `HttpObjectAggregator`, one handler) is not tuned. The client shares CPUs with
+the server, and nothing here was repeated on another machine or kernel. It supports "the same order
+of magnitude as Netty on a small HTTP workload", not "faster than Netty". Reproduce with
+`BenchServer <vthread|nio|netty> <port> 4` from the `gleipnir-bench` test classpath.
