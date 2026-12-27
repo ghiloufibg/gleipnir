@@ -11,6 +11,7 @@ import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.SocketAddress;
+import java.nio.channels.DatagramChannel;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -69,6 +70,28 @@ public final class VirtualThreadTransport implements Transport {
         .name("gleipnir-client-" + address)
         .start(() -> channel.run(initializer, started));
     await(started, config, address);
+    return channel;
+  }
+
+  @Override
+  public Channel bindDatagram(
+      final SocketAddress local,
+      final TransportConfig config,
+      final ChannelInitializer initializer) {
+    final DatagramChannel socket;
+    try {
+      socket = DatagramChannel.open();
+      socket.bind(local);
+    } catch (final IOException e) {
+      throw new GleipnirChannelException("cannot bind UDP socket to " + local, e);
+    }
+    final VirtualThreadDatagramChannel channel =
+        new VirtualThreadDatagramChannel(socket, config, executor);
+    final CompletableFuture<Void> started = new CompletableFuture<>();
+    clients.add(channel);
+    channel.closeFuture().thenRun(() -> clients.remove(channel));
+    Thread.ofVirtual().name("gleipnir-udp-" + local).start(() -> channel.run(initializer, started));
+    await(started, config, local);
     return channel;
   }
 

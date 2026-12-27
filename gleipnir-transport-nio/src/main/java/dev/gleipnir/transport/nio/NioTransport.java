@@ -9,6 +9,7 @@ import dev.gleipnir.core.channel.Transport;
 import dev.gleipnir.core.channel.TransportConfig;
 import java.io.IOException;
 import java.net.SocketAddress;
+import java.nio.channels.DatagramChannel;
 import java.nio.channels.SocketChannel;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -85,6 +86,38 @@ public final class NioTransport implements Transport {
       Thread.currentThread().interrupt();
       channel.failAndClose(e);
       throw new GleipnirChannelException("interrupted while connecting", e);
+    }
+    return channel;
+  }
+
+  @Override
+  public Channel bindDatagram(
+      final SocketAddress local,
+      final TransportConfig config,
+      final ChannelInitializer initializer) {
+    final DatagramChannel socket;
+    try {
+      socket = DatagramChannel.open();
+      socket.bind(local);
+    } catch (final IOException e) {
+      throw new GleipnirChannelException("cannot bind UDP socket to " + local, e);
+    }
+    final EventLoop loop = group.next();
+    final NioDatagramChannel channel = new NioDatagramChannel(socket, config, loop);
+    clients.add(channel);
+    channel.closeFuture().thenRun(() -> clients.remove(channel));
+    loop.execute(() -> channel.register(initializer));
+    try {
+      channel.started().get(config.connectTimeout().toMillis(), TimeUnit.MILLISECONDS);
+    } catch (final TimeoutException e) {
+      channel.close();
+      throw new GleipnirTimeoutException("datagram channel did not become active", e);
+    } catch (final ExecutionException e) {
+      throw new GleipnirChannelException("datagram channel initialization failed", e.getCause());
+    } catch (final InterruptedException e) {
+      Thread.currentThread().interrupt();
+      channel.close();
+      throw new GleipnirChannelException("interrupted while binding", e);
     }
     return channel;
   }

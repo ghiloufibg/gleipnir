@@ -164,6 +164,11 @@ class Http2IntegrationTest {
     final SSLContext context = sslContext();
     final Server server = tlsServer(factory, context);
     final HttpClient client = client(context, HttpClient.Version.HTTP_2);
+    // The JDK client opens several connections for a burst that arrives before it knows the server
+    // speaks h2, so establish the connection first.
+    client.send(
+        HttpRequest.newBuilder(uri(server, "/warmup")).build(),
+        HttpResponse.BodyHandlers.ofString());
 
     final List<java.util.concurrent.CompletableFuture<HttpResponse<String>>> pending =
         new ArrayList<>();
@@ -177,7 +182,7 @@ class Http2IntegrationTest {
     for (int i = 0; i < pending.size(); i++) {
       assertThat(pending.get(i).get().body()).isEqualTo("hello from HTTP/2.0 /n" + i);
     }
-    assertThat(server.activeConnections()).isLessThanOrEqualTo(2);
+    assertThat(server.activeConnections()).isEqualTo(1);
   }
 
   @ParameterizedTest

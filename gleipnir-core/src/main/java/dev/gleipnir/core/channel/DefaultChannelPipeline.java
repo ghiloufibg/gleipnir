@@ -303,6 +303,14 @@ final class DefaultChannelPipeline implements ChannelPipeline {
 
     @Override
     public void write(final ChannelContext ctx, final Object msg) {
+      if (msg instanceof Datagram datagram) {
+        if (!channel.isActive()) {
+          datagram.content().release();
+          throw new GleipnirChannelException("write to closed channel");
+        }
+        channel.doWriteDatagram(datagram);
+        return;
+      }
       if (!(msg instanceof Buffer buffer)) {
         throw new GleipnirChannelException(
             "unsupported outbound message "

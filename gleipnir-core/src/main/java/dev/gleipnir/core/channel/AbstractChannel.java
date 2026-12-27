@@ -38,6 +38,15 @@ public abstract class AbstractChannel implements Channel {
 
   protected abstract void doFlush();
 
+  /**
+   * Sends one datagram. Transports that support UDP override this; the default rejects it and
+   * releases the payload.
+   */
+  protected void doWriteDatagram(final Datagram datagram) {
+    datagram.content().release();
+    throw new GleipnirChannelException("this channel does not carry datagrams");
+  }
+
   /** Closes the connection. Must be idempotent. */
   protected abstract void doClose();
 
