@@ -28,7 +28,6 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 import javax.net.ssl.SSLContext;
-import javax.net.ssl.SSLException;
 import javax.net.ssl.SSLServerSocket;
 import javax.net.ssl.SSLSocket;
 import org.junit.jupiter.api.AfterEach;
@@ -298,7 +297,10 @@ class TlsTest {
         jdkClient(TlsFixtures.clientContextWithoutCertificate("TLSv1.3"), server)) {
       withoutCert.getOutputStream().write(5);
       outcome.set(withoutCert.getInputStream().read());
-    } catch (final SSLException expected) {
+    } catch (final IOException expected) {
+      // TLS 1.3 completes the client's handshake before the server rejects the missing
+      // certificate, so the rejection arrives as an alert (SSLException) or, if the server closes
+      // with the client's byte unread, as a connection reset (SocketException).
       outcome.set(-2);
     }
     assertThat(outcome.get()).isIn(-1, -2);
