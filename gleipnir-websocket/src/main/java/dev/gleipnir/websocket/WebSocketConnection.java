@@ -26,11 +26,18 @@ final class WebSocketConnection implements ChannelHandler {
   private int receivedCloseCode = 1006;
   private String receivedCloseReason = "";
 
+  private final PerMessageDeflate compression;
+  private boolean messageCompressed;
+
   WebSocketConnection(
-      final WebSocketListener listener, final WebSocketSession session, final int maxMessageBytes) {
+      final WebSocketListener listener,
+      final WebSocketSession session,
+      final int maxMessageBytes,
+      final PerMessageDeflate compression) {
     this.listener = listener;
     this.session = session;
     this.maxMessageBytes = maxMessageBytes;
+    this.compression = compression;
   }
 
   void opened() {
@@ -61,6 +68,9 @@ final class WebSocketConnection implements ChannelHandler {
 
   @Override
   public void channelInactive(final ChannelContext ctx) {
+    if (compression != null) {
+      compression.close();
+    }
     reportClose();
     ctx.fireChannelInactive();
   }
@@ -91,6 +101,7 @@ final class WebSocketConnection implements ChannelHandler {
       throw new WebSocketProtocolException(1002, "new data frame inside a fragmented message");
     }
     messageOpcode = frame.opcode();
+    messageCompressed = frame.compressed();
     message = new ByteArrayOutputStream();
     textValidator.reset();
     appendFragment(frame);
@@ -108,6 +119,7 @@ final class WebSocketConnection implements ChannelHandler {
       throw new WebSocketProtocolException(1009, "message too large");
     }
     if (messageOpcode == WebSocketFrame.TEXT
+        && !messageCompressed
         && !textValidator.accept(frame.payload(), frame.fin())) {
       throw new WebSocketProtocolException(1007, "invalid UTF-8 in text message");
     }
@@ -115,10 +127,18 @@ final class WebSocketConnection implements ChannelHandler {
     if (!frame.fin()) {
       return;
     }
-    final byte[] bytes = message.toByteArray();
     final int opcode = messageOpcode;
+    final byte[] wire = message.toByteArray();
+    final boolean wasCompressed = messageCompressed;
     messageOpcode = NO_MESSAGE;
+    messageCompressed = false;
     message = new ByteArrayOutputStream();
+    final byte[] bytes = wasCompressed ? compression.decompress(wire) : wire;
+    if (wasCompressed
+        && opcode == WebSocketFrame.TEXT
+        && !new Utf8Validator().accept(bytes, true)) {
+      throw new WebSocketProtocolException(1007, "invalid UTF-8 in text message");
+    }
     if (opcode == WebSocketFrame.TEXT) {
       final String text = new String(bytes, StandardCharsets.UTF_8);
       callListener(() -> listener.onText(session, text));

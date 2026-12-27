@@ -20,11 +20,23 @@ public final class WebSocketSession {
   private final AtomicBoolean closeSent = new AtomicBoolean();
   private volatile int sentCloseCode = 1006;
 
+  private final PerMessageDeflate compression;
+  private final Object sendLock = new Object();
+
   WebSocketSession(
-      final Channel channel, final HttpRequest handshakeRequest, final Duration closeTimeout) {
+      final Channel channel,
+      final HttpRequest handshakeRequest,
+      final Duration closeTimeout,
+      final PerMessageDeflate compression) {
     this.channel = channel;
     this.handshakeRequest = handshakeRequest;
     this.closeTimeout = closeTimeout;
+    this.compression = compression;
+  }
+
+  /** True if messages are compressed with {@code permessage-deflate} on this connection. */
+  public boolean isCompressed() {
+    return compression != null;
   }
 
   /** The upgrade request on the server side; null on the client side. */
@@ -125,6 +137,15 @@ public final class WebSocketSession {
     if (closeSent.get() || !channel.isActive()) {
       throw new GleipnirChannelException("WebSocket is closed");
     }
-    channel.writeAndFlush(new WebSocketFrame(true, opcode, payload));
+    final boolean data = opcode == WebSocketFrame.TEXT || opcode == WebSocketFrame.BINARY;
+    if (compression == null || !data || payload.length == 0) {
+      channel.writeAndFlush(new WebSocketFrame(true, opcode, payload));
+      return;
+    }
+    // The compression window carries from one message to the next, so compressing and queueing
+    // must happen in the same order for every sender.
+    synchronized (sendLock) {
+      channel.writeAndFlush(new WebSocketFrame(true, opcode, compression.compress(payload), true));
+    }
   }
 }

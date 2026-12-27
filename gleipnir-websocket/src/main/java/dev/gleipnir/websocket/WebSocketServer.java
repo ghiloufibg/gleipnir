@@ -29,13 +29,22 @@ public final class WebSocketServer {
       final SocketAddress address,
       final TransportConfig config,
       final WebSocketAcceptor acceptor) {
+    return start(transport, address, config, WebSocketConfig.defaults(), acceptor);
+  }
+
+  public static Server start(
+      final Transport transport,
+      final SocketAddress address,
+      final TransportConfig config,
+      final WebSocketConfig webSocketConfig,
+      final WebSocketAcceptor acceptor) {
     return transport.bind(
         address,
         config,
         initializer(
             acceptor,
             request -> HttpResponse.text(426, "WebSocket upgrade required"),
-            WebSocketConfig.defaults()));
+            webSocketConfig));
   }
 
   /** The pipeline setup, for use with {@code Tls.bind} or a custom {@code Transport.bind}. */
@@ -112,19 +121,29 @@ public final class WebSocketServer {
         final ChannelContext ctx, final HttpRequest request, final WebSocketListener listener) {
       final String accept =
           WebSocketHandshake.acceptFor(request.headers().get("Sec-WebSocket-Key"));
-      ctx.writeAndFlush(
-          new HttpResponse(
-              101,
-              HttpHeaders.of(
-                  "Upgrade", "websocket", "Connection", "Upgrade", "Sec-WebSocket-Accept", accept),
-              new byte[0]));
+      final PerMessageDeflate.Agreement agreement =
+          config.compression()
+              ? PerMessageDeflate.negotiate(request.headers().getAll("Sec-WebSocket-Extensions"))
+              : null;
+      HttpHeaders headers =
+          HttpHeaders.of(
+              "Upgrade", "websocket", "Connection", "Upgrade", "Sec-WebSocket-Accept", accept);
+      if (agreement != null) {
+        headers = headers.add("Sec-WebSocket-Extensions", agreement.headerValue());
+      }
+      ctx.writeAndFlush(new HttpResponse(101, headers, new byte[0]));
+      final PerMessageDeflate compression =
+          agreement == null
+              ? null
+              : new PerMessageDeflate(agreement, true, config.maxMessageBytes());
       final WebSocketSession session =
-          new WebSocketSession(ctx.channel(), request, config.closeTimeout());
+          new WebSocketSession(ctx.channel(), request, config.closeTimeout(), compression);
       final WebSocketConnection connection =
-          new WebSocketConnection(listener, session, config.maxMessageBytes());
+          new WebSocketConnection(listener, session, config.maxMessageBytes(), compression);
       final var pipeline = ctx.channel().pipeline();
       pipeline
-          .addAfter(this, new WebSocketFrameDecoder(true, config.maxMessageBytes()))
+          .addAfter(
+              this, new WebSocketFrameDecoder(true, config.maxMessageBytes(), compression != null))
           .addAfter(pipeline.get(WebSocketFrameDecoder.class), new WebSocketFrameEncoder(false))
           .addAfter(pipeline.get(WebSocketFrameEncoder.class), connection);
       pipeline.remove(httpDecoder);
