@@ -1,4 +1,4 @@
-package dev.gleipnir.transport.epoll;
+package dev.gleipnir.transport.linux;
 
 import dev.gleipnir.core.GleipnirChannelException;
 import java.lang.foreign.Arena;
@@ -102,6 +102,25 @@ final class Native {
       handle("getsockopt", INT, INT, INT, INT, ADDR, ADDR);
   private static final MethodHandle CLOSE = handle("close", INT, INT);
   private static final MethodHandle SHUTDOWN = handle("shutdown", INT, INT, INT);
+
+  private static final MethodHandle SYSCALL_SETUP =
+      LINKER.downcallHandle(
+          LIBC.find("syscall").orElseThrow(),
+          FunctionDescriptor.of(LONG, LONG, INT, ADDR),
+          Linker.Option.firstVariadicArg(1),
+          CAPTURE);
+  private static final MethodHandle SYSCALL_ENTER =
+      LINKER.downcallHandle(
+          LIBC.find("syscall").orElseThrow(),
+          FunctionDescriptor.of(LONG, LONG, INT, INT, INT, INT, ADDR, LONG),
+          Linker.Option.firstVariadicArg(1),
+          CAPTURE);
+  private static final MethodHandle MMAP =
+      LINKER.downcallHandle(
+          LIBC.find("mmap").orElseThrow(),
+          FunctionDescriptor.of(ADDR, ADDR, LONG, INT, INT, INT, LONG),
+          CAPTURE);
+  private static final MethodHandle MUNMAP = handle("munmap", INT, ADDR, LONG);
 
   private Native() {}
 
@@ -332,10 +351,99 @@ final class Native {
     }
   }
 
-  static int shutdownWrite(final int fd) {
+  static int shutdownBoth(final int fd) {
     try {
       final MemorySegment capture = CAPTURE_STATE.get();
-      return failure((int) SHUTDOWN.invokeExact(capture, fd, 1), capture);
+      return failure((int) SHUTDOWN.invokeExact(capture, fd, 2), capture);
+    } catch (final Throwable t) {
+      throw unexpected(t);
+    }
+  }
+
+  /**
+   * A socket in blocking mode, which is what {@code io_uring} wants: it waits for readiness itself.
+   */
+  static int socketBlocking(final int domain, final int type) {
+    try {
+      final MemorySegment capture = CAPTURE_STATE.get();
+      return failure((int) SOCKET.invokeExact(capture, domain, type | SOCK_CLOEXEC, 0), capture);
+    } catch (final Throwable t) {
+      throw unexpected(t);
+    }
+  }
+
+  static int eventfdBlocking() {
+    try {
+      final MemorySegment capture = CAPTURE_STATE.get();
+      return failure((int) EVENTFD.invokeExact(capture, 0, EFD_CLOEXEC), capture);
+    } catch (final Throwable t) {
+      throw unexpected(t);
+    }
+  }
+
+  static final int PROT_READ_WRITE = 0x3;
+  static final int MAP_SHARED_POPULATE = 0x1 | 0x8000;
+
+  /** {@code io_uring_setup(entries, params)}: the ring descriptor, or {@code -errno}. */
+  static int ioUringSetup(final int entries, final MemorySegment params) {
+    try {
+      final MemorySegment capture = CAPTURE_STATE.get();
+      return (int)
+          failure((long) SYSCALL_SETUP.invokeExact(capture, 425L, entries, params), capture);
+    } catch (final Throwable t) {
+      throw unexpected(t);
+    }
+  }
+
+  /** {@code io_uring_enter}: submitted count, or {@code -errno}. */
+  static int ioUringEnter(
+      final int ringFd,
+      final int toSubmit,
+      final int minComplete,
+      final int flags,
+      final MemorySegment argument,
+      final long argumentSize) {
+    try {
+      final MemorySegment capture = CAPTURE_STATE.get();
+      return (int)
+          failure(
+              (long)
+                  SYSCALL_ENTER.invokeExact(
+                      capture, 426L, ringFd, toSubmit, minComplete, flags, argument, argumentSize),
+              capture);
+    } catch (final Throwable t) {
+      throw unexpected(t);
+    }
+  }
+
+  /** Maps a region of a file descriptor; throws if the kernel refuses. */
+  static MemorySegment mmap(final long length, final int fd, final long offset) {
+    try {
+      final MemorySegment capture = CAPTURE_STATE.get();
+      final MemorySegment address =
+          (MemorySegment)
+              MMAP.invokeExact(
+                  capture,
+                  MemorySegment.NULL,
+                  length,
+                  PROT_READ_WRITE,
+                  MAP_SHARED_POPULATE,
+                  fd,
+                  offset);
+      if (address.address() == -1L) {
+        throw new GleipnirChannelException(
+            "mmap failed: " + describe(-(int) ERRNO.get(capture, 0L)));
+      }
+      return address.reinterpret(length);
+    } catch (final Throwable t) {
+      throw unexpected(t);
+    }
+  }
+
+  static void munmap(final MemorySegment region) {
+    try {
+      final MemorySegment capture = CAPTURE_STATE.get();
+      final int ignored = (int) MUNMAP.invokeExact(capture, region, region.byteSize());
     } catch (final Throwable t) {
       throw unexpected(t);
     }

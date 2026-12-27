@@ -1,4 +1,4 @@
-package dev.gleipnir.transport.epoll;
+package dev.gleipnir.transport.linux;
 
 import dev.gleipnir.core.GleipnirChannelException;
 import dev.gleipnir.core.buffer.Buffer;

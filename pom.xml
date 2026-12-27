@@ -14,7 +14,7 @@
     <module>gleipnir-core</module>
     <module>gleipnir-transport-vthread</module>
     <module>gleipnir-transport-nio</module>
-    <module>gleipnir-transport-epoll</module>
+    <module>gleipnir-transport-linux</module>
     <module>gleipnir-tls</module>
     <module>gleipnir-http</module>
     <module>gleipnir-websocket</module>
@@ -51,7 +51,7 @@
       </dependency>
       <dependency>
         <groupId>dev.gleipnir</groupId>
-        <artifactId>gleipnir-transport-epoll</artifactId>
+        <artifactId>gleipnir-transport-linux</artifactId>
         <version>${project.version}</version>
       </dependency>
       <dependency>

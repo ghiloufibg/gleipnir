@@ -10,8 +10,8 @@
     <version>0.1.0-SNAPSHOT</version>
   </parent>
 
-  <artifactId>gleipnir-transport-epoll</artifactId>
-  <name>Gleipnir epoll Transport</name>
+  <artifactId>gleipnir-transport-linux</artifactId>
+  <name>Gleipnir Linux Transport (epoll, io_uring)</name>
 
   <dependencies>
     <dependency>

@@ -1,4 +1,4 @@
-package dev.gleipnir.transport.epoll;
+package dev.gleipnir.transport.linux;
 
 import dev.gleipnir.core.GleipnirChannelException;
 import dev.gleipnir.core.GleipnirTimeoutException;
@@ -20,46 +20,64 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * An event-loop transport that talks to the Linux kernel directly: {@code epoll}, {@code eventfd}
- * and the socket system calls, bound with the foreign function API. It behaves like the NIO
- * transport and runs the same handlers; it needs Linux and {@code --enable-native-access} for this
- * module.
+ * An event-loop transport on Linux {@code io_uring}: instead of being told that a socket is ready,
+ * each loop submits accepts, receives and sends to the kernel and handles their completions. It
+ * runs the same handlers as the other transports.
+ *
+ * <p>It needs Linux 5.11 or newer, {@code --enable-native-access}, and an environment that allows
+ * the {@code io_uring} system calls; container runtimes often block them by default, which {@link
+ * #isAvailable()} reports as unavailable.
  */
-public final class EpollTransport implements Transport {
+public final class IoUringTransport implements Transport {
 
   private static final AtomicInteger GROUPS = new AtomicInteger();
+  private static volatile Boolean available;
 
-  private final List<EpollEventLoop> loops = new ArrayList<>();
+  private final List<IoUringEventLoop> loops = new ArrayList<>();
   private final AtomicInteger next = new AtomicInteger();
   private final Set<Server> servers = ConcurrentHashMap.newKeySet();
   private final Set<Channel> clients = ConcurrentHashMap.newKeySet();
 
   /** Creates a transport with one loop per available processor, at least two. */
-  public EpollTransport() {
+  public IoUringTransport() {
     this(Math.max(2, Runtime.getRuntime().availableProcessors()));
   }
 
-  public EpollTransport(final int loopThreads) {
+  public IoUringTransport(final int loopThreads) {
     if (!isAvailable()) {
-      throw new GleipnirChannelException("the epoll transport needs Linux");
+      throw new GleipnirChannelException("io_uring is not available here");
     }
     if (loopThreads <= 0) {
       throw new GleipnirChannelException("loopThreads must be positive");
     }
     final int id = GROUPS.incrementAndGet();
     for (int i = 0; i < loopThreads; i++) {
-      loops.add(new EpollEventLoop("gleipnir-epoll-" + id + "-" + i));
+      loops.add(new IoUringEventLoop("gleipnir-io-uring-" + id + "-" + i));
     }
-    loops.forEach(EpollEventLoop::start);
+    loops.forEach(IoUringEventLoop::start);
   }
 
-  /** True on Linux, the only operating system with epoll. */
+  /** True on Linux when the kernel lets this process create an {@code io_uring}. */
   public static boolean isAvailable() {
-    // Checked here and not in Native, whose static initializer binds Linux-only symbols.
-    return System.getProperty("os.name", "").toLowerCase().contains("linux");
+    Boolean known = available;
+    if (known == null) {
+      known = EpollTransport.isAvailable() && probe();
+      available = known;
+    }
+    return known;
   }
 
-  private EpollEventLoop nextLoop() {
+  private static boolean probe() {
+    try {
+      final IoUring ring = new IoUring(4);
+      ring.close();
+      return true;
+    } catch (final RuntimeException | LinkageError e) {
+      return false;
+    }
+  }
+
+  private IoUringEventLoop nextLoop() {
     return loops.get(Math.floorMod(next.getAndIncrement(), loops.size()));
   }
 
@@ -73,7 +91,7 @@ public final class EpollTransport implements Transport {
       final SocketAddress address,
       final TransportConfig config,
       final ChannelInitializer initializer) {
-    final Server server = new EpollServer(address, this::nextLoop, config, initializer);
+    final Server server = new IoUringServer(address, this::nextLoop, config, initializer);
     servers.add(server);
     return server;
   }
@@ -83,12 +101,12 @@ public final class EpollTransport implements Transport {
       final SocketAddress address,
       final TransportConfig config,
       final ChannelInitializer initializer) {
-    final int fd = Native.socket(Native.domainOf(address), Native.SOCK_STREAM);
+    final int fd = Native.socketBlocking(Native.domainOf(address), Native.SOCK_STREAM);
     if (fd < 0) {
       throw new GleipnirChannelException("cannot open socket: " + Native.describe(fd));
     }
-    final EpollEventLoop loop = nextLoop();
-    final EpollChannel channel = new EpollChannel(fd, config, loop);
+    final IoUringEventLoop loop = nextLoop();
+    final IoUringChannel channel = new IoUringChannel(fd, config, loop);
     clients.add(channel);
     channel.closeFuture().thenRun(() -> clients.remove(channel));
     loop.execute(() -> channel.connect(address, initializer));
@@ -117,7 +135,7 @@ public final class EpollTransport implements Transport {
       final SocketAddress local,
       final TransportConfig config,
       final ChannelInitializer initializer) {
-    final int fd = Native.socket(Native.domainOf(local), Native.SOCK_DGRAM);
+    final int fd = Native.socketBlocking(Native.domainOf(local), Native.SOCK_DGRAM);
     if (fd < 0) {
       throw new GleipnirChannelException("cannot open UDP socket: " + Native.describe(fd));
     }
@@ -131,8 +149,8 @@ public final class EpollTransport implements Transport {
             "cannot bind UDP socket to " + local + ": " + Native.describe(bound));
       }
     }
-    final EpollEventLoop loop = nextLoop();
-    final EpollDatagramChannel channel = new EpollDatagramChannel(fd, config, loop);
+    final IoUringEventLoop loop = nextLoop();
+    final IoUringDatagramChannel channel = new IoUringDatagramChannel(fd, config, loop);
     clients.add(channel);
     channel.closeFuture().thenRun(() -> clients.remove(channel));
     loop.execute(() -> channel.register(initializer));
@@ -155,10 +173,10 @@ public final class EpollTransport implements Transport {
   public void close() {
     servers.forEach(Server::close);
     clients.forEach(Channel::close);
-    loops.forEach(EpollEventLoop::shutdown);
-    for (final EpollEventLoop loop : loops) {
+    loops.forEach(IoUringEventLoop::shutdown);
+    for (final IoUringEventLoop loop : loops) {
       try {
-        loop.awaitTermination(5, TimeUnit.SECONDS);
+        loop.awaitTermination(10, TimeUnit.SECONDS);
       } catch (final InterruptedException e) {
         Thread.currentThread().interrupt();
         return;

@@ -32,6 +32,10 @@
     </dependency>
     <dependency>
       <groupId>dev.gleipnir</groupId>
+      <artifactId>gleipnir-transport-linux</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>dev.gleipnir</groupId>
       <artifactId>gleipnir-examples</artifactId>
       <version>${project.version}</version>
     </dependency>

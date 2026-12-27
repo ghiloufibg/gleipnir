@@ -1,4 +1,4 @@
-package dev.gleipnir.transport.epoll;
+package dev.gleipnir.transport.linux;
 
 import dev.gleipnir.core.GleipnirChannelException;
 import dev.gleipnir.core.channel.ChannelInitializer;
@@ -21,39 +21,44 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
 
 /** Accepts on one loop and hands each connection to the next loop of the group. */
-final class EpollServer implements Server, EpollEventLoop.FdHandler {
+final class IoUringServer implements Server, IoUringEventLoop.Resource {
 
-  private static final System.Logger LOG = System.getLogger(EpollServer.class.getName());
+  private static final System.Logger LOG = System.getLogger(IoUringServer.class.getName());
   private static final long POLL_MILLIS = 10;
 
   private final int fd;
   private final SocketAddress boundAddress;
-  private final Supplier<EpollEventLoop> loops;
-  private final EpollEventLoop acceptLoop;
+  private final Supplier<IoUringEventLoop> loops;
+  private final IoUringEventLoop acceptLoop;
   private final TransportConfig config;
   private final ChannelInitializer initializer;
-  private final Set<EpollChannel> channels = ConcurrentHashMap.newKeySet();
+  private final Arena arena = Arena.ofShared();
+  private final MemorySegment peerAddress = arena.allocate(Native.SOCKADDR_STORAGE_SIZE);
+  private final MemorySegment peerLength = arena.allocate(4);
+  private final CompletableFuture<Void> listenerClosed = new CompletableFuture<>();
+  private final Set<IoUringChannel> channels = ConcurrentHashMap.newKeySet();
   private final AtomicInteger active = new AtomicInteger();
   private final AtomicLong rejected = new AtomicLong();
   private volatile boolean accepting = true;
-  private boolean closed;
+  private boolean closing;
+  private boolean acceptInFlight;
 
-  EpollServer(
+  IoUringServer(
       final SocketAddress address,
-      final Supplier<EpollEventLoop> loops,
+      final Supplier<IoUringEventLoop> loops,
       final TransportConfig config,
       final ChannelInitializer initializer) {
     this.loops = loops;
     this.config = config;
     this.initializer = initializer;
     this.acceptLoop = loops.get();
-    fd = Native.socket(Native.domainOf(address), Native.SOCK_STREAM);
+    fd = Native.socketBlocking(Native.domainOf(address), Native.SOCK_STREAM);
     if (fd < 0) {
       throw new GleipnirChannelException("cannot create socket: " + Native.describe(fd));
     }
-    try (Arena arena = Arena.ofConfined()) {
+    try (Arena temporary = Arena.ofConfined()) {
       Native.setIntOption(fd, Native.SOL_SOCKET, Native.SO_REUSEADDR, 1);
-      final MemorySegment storage = arena.allocate(Native.SOCKADDR_STORAGE_SIZE);
+      final MemorySegment storage = temporary.allocate(Native.SOCKADDR_STORAGE_SIZE);
       final int length = Native.encode(address, storage);
       final int bound = Native.bind(fd, storage, length);
       if (bound < 0) {
@@ -64,26 +69,23 @@ final class EpollServer implements Server, EpollEventLoop.FdHandler {
       if (listening < 0) {
         throw new GleipnirChannelException("cannot listen: " + Native.describe(listening));
       }
-      final MemorySegment size = arena.allocate(4);
+      final MemorySegment size = temporary.allocate(4);
       size.set(ValueLayout.JAVA_INT, 0, Native.SOCKADDR_STORAGE_SIZE);
       Native.getsockname(fd, storage, size);
       boundAddress = Native.decode(storage);
     } catch (final RuntimeException e) {
       Native.close(fd);
+      arena.close();
       throw e;
     }
-    final CompletableFuture<Void> registered = new CompletableFuture<>();
+    final CompletableFuture<Void> started = new CompletableFuture<>();
     acceptLoop.execute(
         () -> {
-          try {
-            acceptLoop.attach(fd, this);
-            acceptLoop.register(fd, Native.EPOLLIN);
-            registered.complete(null);
-          } catch (final RuntimeException e) {
-            registered.completeExceptionally(e);
-          }
+          acceptLoop.track(this);
+          armAccept();
+          started.complete(null);
         });
-    await(registered, "registering listener");
+    await(started, "registering listener");
   }
 
   @Override
@@ -101,29 +103,36 @@ final class EpollServer implements Server, EpollEventLoop.FdHandler {
     return rejected.get();
   }
 
-  @Override
-  public void handle(final int events) {
-    try (Arena arena = Arena.ofConfined()) {
-      final MemorySegment address = arena.allocate(Native.SOCKADDR_STORAGE_SIZE);
-      final MemorySegment length = arena.allocate(4);
-      while (true) {
-        length.set(ValueLayout.JAVA_INT, 0, Native.SOCKADDR_STORAGE_SIZE);
-        final int accepted = Native.accept(fd, address, length);
-        if (accepted == -Native.EAGAIN) {
-          return;
-        }
-        if (accepted == -Native.EINTR) {
-          continue;
-        }
-        if (accepted < 0) {
-          if (accepting) {
-            LOG.log(System.Logger.Level.WARNING, "accept failed: {0}", Native.describe(accepted));
-          }
-          return;
-        }
-        dispatch(accepted);
-      }
+  private void armAccept() {
+    if (closing) {
+      return;
     }
+    acceptInFlight = true;
+    peerLength.set(ValueLayout.JAVA_INT, 0, Native.SOCKADDR_STORAGE_SIZE);
+    acceptLoop.accept(fd, peerAddress, peerLength, this::onAccept);
+  }
+
+  private void onAccept(final int result) {
+    acceptInFlight = false;
+    if (closing) {
+      if (result >= 0) {
+        Native.close(result);
+      }
+      releaseListener();
+      return;
+    }
+    if (result >= 0) {
+      dispatch(result);
+      armAccept();
+      return;
+    }
+    if (result == -Native.EINTR || result == -103 /* ECONNABORTED */) {
+      armAccept();
+      return;
+    }
+    LOG.log(System.Logger.Level.WARNING, "accept failed: {0}", Native.describe(result));
+    // Do not spin on a persistent failure such as running out of descriptors.
+    acceptLoop.schedule(this::armAccept, 100, TimeUnit.MILLISECONDS);
   }
 
   private void dispatch(final int accepted) {
@@ -137,12 +146,12 @@ final class EpollServer implements Server, EpollEventLoop.FdHandler {
       return;
     }
     active.incrementAndGet();
-    final EpollEventLoop target = loops.get();
+    final IoUringEventLoop target = loops.get();
     target.execute(() -> adopt(accepted, target));
   }
 
-  private void adopt(final int accepted, final EpollEventLoop target) {
-    final EpollChannel channel = new EpollChannel(accepted, config, target);
+  private void adopt(final int accepted, final IoUringEventLoop target) {
+    final IoUringChannel channel = new IoUringChannel(accepted, config, target);
     channels.add(channel);
     channel
         .closeFuture()
@@ -161,13 +170,8 @@ final class EpollServer implements Server, EpollEventLoop.FdHandler {
   @Override
   public void shutdown(final Duration drainTimeout) {
     accepting = false;
-    final CompletableFuture<Void> unbound = new CompletableFuture<>();
-    acceptLoop.execute(
-        () -> {
-          closeNow();
-          unbound.complete(null);
-        });
-    await(unbound, "closing listener");
+    acceptLoop.execute(this::closeNow);
+    await(listenerClosed, "closing listener");
     channels.forEach(channel -> channel.fireUserEventTriggered(ShutdownEvent.INSTANCE));
     awaitDrained(System.nanoTime() + drainTimeout.toNanos());
     channels.forEach(channel -> channel.executor().execute(channel::closeNow));
@@ -179,14 +183,28 @@ final class EpollServer implements Server, EpollEventLoop.FdHandler {
     shutdown(Duration.ZERO);
   }
 
+  /** Stops accepting; the descriptor is released when the pending accept has completed. */
   @Override
   public void closeNow() {
-    if (closed) {
+    if (closing) {
       return;
     }
-    closed = true;
-    acceptLoop.deregister(fd);
+    closing = true;
+    // A pending accept on a listening socket returns once the socket is shut down.
+    Native.shutdownBoth(fd);
+    if (!acceptInFlight) {
+      releaseListener();
+    }
+  }
+
+  private void releaseListener() {
+    if (listenerClosed.isDone()) {
+      return;
+    }
+    acceptLoop.untrack(this);
     Native.close(fd);
+    arena.close();
+    listenerClosed.complete(null);
   }
 
   private void awaitDrained(final long deadlineNanos) {
