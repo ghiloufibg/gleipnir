@@ -114,7 +114,22 @@ The same `HttpHandler` serves HTTP/1.1 and HTTP/2; a connection is recognised by
 `TlsOptions.defaults().withApplicationProtocols("h2", "http/1.1")` and pass
 `Http2Server.initializer(...)` to `Tls.bind`. `Http2Server.http2OnlyInitializer(...)` rejects
 anything else with GOAWAY. Each request runs on its own virtual thread, so a slow handler does
-not hold up the other streams of the connection; there is no server push, and `Upgrade: h2c` is not supported.
+not hold up the other streams of the connection.
+
+A cleartext HTTP/1.1 request with `Upgrade: h2c` and a valid `HTTP2-Settings` header switches the
+connection to HTTP/2 and is answered on stream 1 (RFC 7540 section 3.2, deprecated by RFC 9113);
+a request with a missing or malformed `HTTP2-Settings` is served as plain HTTP/1.1.
+
+Server push is off by default. Pass a `PushPolicy` to choose resources to push along with a
+`GET` response:
+
+```java
+Http2Server.start(transport, address, config, HttpLimits.defaults(), handler,
+    (request, response) -> request.path().equals("/") ? List.of("/style.css") : List.of());
+```
+
+Each path is run through the same handler as a `GET` and sent in a promised stream. Nothing is
+pushed if the client set `SETTINGS_ENABLE_PUSH` to 0, and at most 16 resources per response.
 
 ### UDP
 
@@ -200,8 +215,12 @@ stops, so the first WebSocket frames sent right behind the handshake are not mis
 
 ## Limits and non-goals
 
-- No HTTP/3, no `Upgrade: h2c`, no HTTP/2 server push, no `io_uring` features beyond plain
-  single-shot accept, connect, receive and send (no multishot, registered buffers or zero-copy).
+- No HTTP/3 (QUIC has no JDK API and would need its own implementation), and no `io_uring`
+  features beyond plain single-shot accept, connect, receive and send (no multishot, registered
+  buffers or zero-copy; multishot receive and zero-copy send need Linux 6.0, and the kernel used
+  here is 5.15, so they could not be tested).
+- HTTP/2 push and `h2c` upgrade are tested with the JDK `HttpClient` (cleartext) and raw frames.
+  No other client was tried, and `h2spec` does not cover either.
 - Not a web framework: no routing, JSON or dependency injection.
 - HTTP bodies are read fully into memory (bounded by `HttpLimits`), and the static file handler
   reads whole files. Streaming bodies are not supported.
