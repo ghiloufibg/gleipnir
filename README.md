@@ -212,7 +212,7 @@ stops, so the first WebSocket frames sent right behind the handshake are not mis
 - On the event-loop transports, TLS delegated tasks (certificate validation) run inline on the loop
   thread.
 - The `epoll` and `io_uring` transports have only been run on Linux x86-64 (Docker Desktop, WSL2
-  kernel 5.15). The AArch64 `struct epoll_event` layout follows the ABI but is untested. TLS runs on
+  kernel 5.15). On AArch64 only `epoll`, and only under QEMU user-mode emulation in Docker, has run (the parity and UDP suites pass; `io_uring` is unavailable there); it has not run on real ARM hardware. TLS runs on
   both (`SslHandler` is transport-independent) and passes the whole `gleipnir-tls` suite there.
 - The native memory of a closed `io_uring` channel is released when its last in-flight operation has
   completed, not when the channel closes.
