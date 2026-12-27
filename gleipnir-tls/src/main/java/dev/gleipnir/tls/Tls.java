@@ -131,7 +131,12 @@ public final class Tls {
   private static SSLEngine serverEngine(final SSLContext context, final TlsOptions options) {
     final SSLEngine engine = context.createSSLEngine();
     engine.setUseClientMode(false);
-    engine.setNeedClientAuth(options.requireClientAuth());
+    final SSLParameters parameters = engine.getSSLParameters();
+    parameters.setNeedClientAuth(options.requireClientAuth());
+    if (!options.applicationProtocols().isEmpty()) {
+      parameters.setApplicationProtocols(options.applicationProtocols().toArray(String[]::new));
+    }
+    engine.setSSLParameters(parameters);
     return engine;
   }
 
@@ -142,11 +147,14 @@ public final class Tls {
     final SSLEngine engine =
         host == null ? context.createSSLEngine() : context.createSSLEngine(host, port);
     engine.setUseClientMode(true);
+    final SSLParameters parameters = engine.getSSLParameters();
     if (options.verifyHostname()) {
-      final SSLParameters parameters = engine.getSSLParameters();
       parameters.setEndpointIdentificationAlgorithm("HTTPS");
-      engine.setSSLParameters(parameters);
     }
+    if (!options.applicationProtocols().isEmpty()) {
+      parameters.setApplicationProtocols(options.applicationProtocols().toArray(String[]::new));
+    }
+    engine.setSSLParameters(parameters);
     return engine;
   }
 }

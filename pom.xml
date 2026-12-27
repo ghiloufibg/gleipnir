@@ -17,6 +17,7 @@
     <module>gleipnir-tls</module>
     <module>gleipnir-http</module>
     <module>gleipnir-websocket</module>
+    <module>gleipnir-http2</module>
     <module>gleipnir-examples</module>
     <module>gleipnir-bench</module>
   </modules>
@@ -60,6 +61,11 @@
       <dependency>
         <groupId>dev.gleipnir</groupId>
         <artifactId>gleipnir-websocket</artifactId>
+        <version>${project.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>dev.gleipnir</groupId>
+        <artifactId>gleipnir-http2</artifactId>
         <version>${project.version}</version>
       </dependency>
       <dependency>
