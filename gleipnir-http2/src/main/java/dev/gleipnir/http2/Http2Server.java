@@ -19,7 +19,8 @@ import java.util.List;
  * knowledge, or after TLS with ALPN {@code h2}), anything else is served as HTTP/1.1, so one port
  * speaks both. The {@code Upgrade: h2c} mechanism is not supported.
  *
- * <p>Streams of one connection are served one request at a time; there is no server push.
+ * <p>Streams run concurrently: each request is handled on its own virtual thread. There is no
+ * server push.
  */
 public final class Http2Server {
 

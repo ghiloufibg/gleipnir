@@ -111,8 +111,8 @@ The same `HttpHandler` serves HTTP/1.1 and HTTP/2; a connection is recognised by
 (the HTTP/2 client preface), so one port speaks both. Over TLS, configure
 `TlsOptions.defaults().withApplicationProtocols("h2", "http/1.1")` and pass
 `Http2Server.initializer(...)` to `Tls.bind`. `Http2Server.http2OnlyInitializer(...)` rejects
-anything else with GOAWAY. Requests of one connection are handled one at a time, there is no server
-push, and `Upgrade: h2c` is not supported.
+anything else with GOAWAY. Each request runs on its own virtual thread, so a slow handler does
+not hold up the other streams of the connection; there is no server push, and `Upgrade: h2c` is not supported.
 
 ### UDP
 
@@ -203,8 +203,8 @@ stops, so the first WebSocket frames sent right behind the handshake are not mis
 - Not a web framework: no routing, JSON or dependency injection.
 - HTTP bodies are read fully into memory (bounded by `HttpLimits`), and the static file handler
   reads whole files. Streaming bodies are not supported.
-- HTTP/2 requests of one connection are handled one at a time on the connection's thread, so one
-  slow handler delays the other streams of that connection.
+- HTTP/2 handlers run on a virtual thread per request with no limit besides the 100 concurrent
+  streams the server announces; response writes are serialised by a lock on the connection.
 - A peer that half-closes its sending side is treated as closed.
 - `permessage-deflate` offers with `server_max_window_bits` below 15 are declined (the JDK deflater
   has a fixed 32 KiB window). Text in a compressed message is checked for UTF-8 after

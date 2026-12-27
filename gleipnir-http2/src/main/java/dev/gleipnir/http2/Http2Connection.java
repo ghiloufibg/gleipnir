@@ -24,9 +24,9 @@ import java.util.Set;
  * The server side of one HTTP/2 connection (RFC 9113): stream state, flow control, header blocks
  * and the translation of complete requests into {@link HttpHandler} calls.
  *
- * <p>A request is passed to the handler when it has been received completely, on the thread that
- * reads the connection, so requests of one connection are handled one at a time. The response is
- * written as HEADERS and DATA frames within the flow-control windows of the peer.
+ * <p>A request is passed to the handler when it has been received completely, on a new virtual
+ * thread, so a slow handler does not hold up other streams. The response is written as HEADERS and
+ * DATA frames within the flow-control windows of the peer.
  */
 final class Http2Connection implements ChannelHandler {
 
@@ -66,6 +66,7 @@ final class Http2Connection implements ChannelHandler {
     byte[] pending;
     int pendingOffset;
     boolean headersSeen;
+    boolean handling;
 
     Stream(final int id, final long sendWindow) {
       this.id = id;
@@ -112,7 +113,7 @@ final class Http2Connection implements ChannelHandler {
   }
 
   @Override
-  public void channelRead(final ChannelContext ctx, final Object msg) {
+  public synchronized void channelRead(final ChannelContext ctx, final Object msg) {
     if (!(msg instanceof Http2Frame frame)) {
       ctx.fireChannelRead(msg);
       return;
@@ -130,7 +131,7 @@ final class Http2Connection implements ChannelHandler {
   }
 
   @Override
-  public void exceptionCaught(final ChannelContext ctx, final Throwable cause) {
+  public synchronized void exceptionCaught(final ChannelContext ctx, final Throwable cause) {
     if (cause instanceof Http2Exception e) {
       fail(ctx, e);
       ctx.flush();
@@ -140,7 +141,7 @@ final class Http2Connection implements ChannelHandler {
   }
 
   @Override
-  public void userEventTriggered(final ChannelContext ctx, final Object event) {
+  public synchronized void userEventTriggered(final ChannelContext ctx, final Object event) {
     if (event == ShutdownEvent.INSTANCE) {
       goAway(ctx, Http2Exception.NO_ERROR, "shutting down");
       ctx.flush();
@@ -151,7 +152,7 @@ final class Http2Connection implements ChannelHandler {
   }
 
   @Override
-  public void channelInactive(final ChannelContext ctx) {
+  public synchronized void channelInactive(final ChannelContext ctx) {
     streams.clear();
     ctx.fireChannelInactive();
   }
@@ -460,14 +461,43 @@ final class Http2Connection implements ChannelHandler {
             "HTTP/2.0",
             new HttpHeaders(stream.headers),
             stream.body.toByteArray());
-    HttpResponse response;
-    try {
-      response = handler.handle(request);
-    } catch (final RuntimeException e) {
-      LOG.log(System.Logger.Level.WARNING, "handler failed for " + request, e);
-      response = HttpResponse.text(500, "internal server error");
+    // The handler may block, so it runs on its own virtual thread and does not hold up the other
+    // streams. The response goes back through the channel executor and the connection lock.
+    stream.handling = true;
+    Thread.ofVirtual()
+        .name("gleipnir-h2-stream-" + stream.id)
+        .start(
+            () -> {
+              HttpResponse response;
+              try {
+                response = handler.handle(request);
+              } catch (final RuntimeException e) {
+                LOG.log(System.Logger.Level.WARNING, "handler failed for " + request, e);
+                response = HttpResponse.text(500, "internal server error");
+              }
+              final HttpResponse result = response;
+              ctx.channel()
+                  .executor()
+                  .execute(() -> deliver(ctx, stream, result, request.method().equals("HEAD")));
+            });
+  }
+
+  private synchronized void deliver(
+      final ChannelContext ctx,
+      final Stream stream,
+      final HttpResponse response,
+      final boolean headOnly) {
+    stream.handling = false;
+    if (goAwaySent || !ctx.channel().isActive() || streams.get(stream.id) != stream) {
+      return;
     }
-    sendResponse(ctx, stream, response, request.method().equals("HEAD"));
+    try {
+      sendResponse(ctx, stream, response, headOnly);
+    } catch (final Http2Exception e) {
+      fail(ctx, e);
+    } finally {
+      ctx.flush();
+    }
   }
 
   private void sendResponse(
@@ -716,6 +746,9 @@ final class Http2Connection implements ChannelHandler {
       final int flags,
       final int streamId,
       final byte[] payload) {
+    if (!ctx.channel().isActive()) {
+      return;
+    }
     ctx.write(new Http2Frame(type, flags, streamId, payload));
   }
 

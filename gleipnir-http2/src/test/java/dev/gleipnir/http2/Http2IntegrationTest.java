@@ -187,6 +187,36 @@ class Http2IntegrationTest {
 
   @ParameterizedTest
   @MethodSource("transports")
+  void a_slow_stream_does_not_block_the_others_on_the_same_connection(
+      final Supplier<Transport> factory) throws Exception {
+    final SSLContext context = sslContext();
+    final Server server = tlsServer(factory, context);
+    final HttpClient client = client(context, HttpClient.Version.HTTP_2);
+    client.send(
+        HttpRequest.newBuilder(uri(server, "/warmup")).build(),
+        HttpResponse.BodyHandlers.ofString());
+
+    final long start = System.nanoTime();
+    final var slow =
+        client.sendAsync(
+            HttpRequest.newBuilder(uri(server, "/slow")).build(),
+            HttpResponse.BodyHandlers.ofString());
+    final var fast =
+        client.sendAsync(
+            HttpRequest.newBuilder(uri(server, "/fast")).build(),
+            HttpResponse.BodyHandlers.ofString());
+
+    assertThat(fast.get(10, java.util.concurrent.TimeUnit.SECONDS).body())
+        .isEqualTo("hello from HTTP/2.0 /fast");
+    final long fastMillis = (System.nanoTime() - start) / 1_000_000;
+    assertThat(slow.isDone()).as("slow response must still be pending").isFalse();
+    assertThat(fastMillis).isLessThan(1500);
+    assertThat(slow.get(10, java.util.concurrent.TimeUnit.SECONDS).body())
+        .isEqualTo("hello from HTTP/2.0 /slow");
+  }
+
+  @ParameterizedTest
+  @MethodSource("transports")
   void an_http1_client_is_served_on_the_same_port(final Supplier<Transport> factory)
       throws Exception {
     final SSLContext context = sslContext();

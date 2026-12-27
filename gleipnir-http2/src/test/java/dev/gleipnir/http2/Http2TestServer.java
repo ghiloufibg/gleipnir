@@ -21,10 +21,18 @@ public final class Http2TestServer {
   private Http2TestServer() {}
 
   public static HttpHandler handler() {
-    return request ->
-        request.method().equals("POST")
-            ? HttpResponse.ok(request.body(), "application/octet-stream")
-            : HttpResponse.text(200, "hello from " + request.version() + " " + request.path());
+    return request -> {
+      if (request.path().equals("/slow")) {
+        try {
+          Thread.sleep(2000);
+        } catch (final InterruptedException e) {
+          Thread.currentThread().interrupt();
+        }
+      }
+      return request.method().equals("POST")
+          ? HttpResponse.ok(request.body(), "application/octet-stream")
+          : HttpResponse.text(200, "hello from " + request.version() + " " + request.path());
+    };
   }
 
   public static Server start(
