@@ -1,6 +1,8 @@
 package dev.gleipnir.tls;
 
 import dev.gleipnir.core.channel.Transport;
+import dev.gleipnir.transport.linux.EpollTransport;
+import dev.gleipnir.transport.linux.IoUringTransport;
 import dev.gleipnir.transport.nio.NioTransport;
 import dev.gleipnir.transport.vthread.VirtualThreadTransport;
 import java.io.IOException;
@@ -39,9 +41,19 @@ final class TlsFixtures {
   }
 
   static Stream<Arguments> transports() {
-    return Stream.of(
-        Arguments.of(Named.of("virtual-thread", (Supplier<Transport>) VirtualThreadTransport::new)),
-        Arguments.of(Named.of("event-loop", (Supplier<Transport>) () -> new NioTransport(2))));
+    final Stream.Builder<Arguments> all = Stream.builder();
+    all.add(
+        Arguments.of(
+            Named.of("virtual-thread", (Supplier<Transport>) VirtualThreadTransport::new)));
+    all.add(Arguments.of(Named.of("event-loop", (Supplier<Transport>) () -> new NioTransport(2))));
+    if (EpollTransport.isAvailable()) {
+      all.add(Arguments.of(Named.of("epoll", (Supplier<Transport>) () -> new EpollTransport(2))));
+    }
+    if (IoUringTransport.isAvailable()) {
+      all.add(
+          Arguments.of(Named.of("io-uring", (Supplier<Transport>) () -> new IoUringTransport(2))));
+    }
+    return all.build();
   }
 
   static SSLContext serverContext(final String protocol) {

@@ -193,7 +193,8 @@ stops, so the first WebSocket frames sent right behind the handshake are not mis
   HTTP/2, and the `epoll` and `io_uring` suites on Linux (`mvn verify -pl gleipnir-examples -am`
   inside a JDK 25 container started with `--security-opt seccomp=unconfined`, which Docker's
   default profile otherwise blocks `io_uring`). On Docker Desktop (WSL2 kernel 5.15) that run is 214
-  tests on four transports, all passing, twice in a row.
+  tests on four transports, all passing, twice in a row; `-pl gleipnir-tls -am` runs the TLS suite
+  (TLS 1.2 and 1.3, mutual auth, HTTPS) on the same four transports.
 
 ## Limits and non-goals
 
@@ -211,8 +212,8 @@ stops, so the first WebSocket frames sent right behind the handshake are not mis
 - On the event-loop transports, TLS delegated tasks (certificate validation) run inline on the loop
   thread.
 - The `epoll` and `io_uring` transports have only been run on Linux x86-64 (Docker Desktop, WSL2
-  kernel 5.15). The AArch64 `struct epoll_event` layout follows the ABI but is untested. Neither is
-  part of the TLS test matrix; TLS on an event loop is exercised through the NIO transport.
+  kernel 5.15). The AArch64 `struct epoll_event` layout follows the ABI but is untested. TLS runs on
+  both (`SslHandler` is transport-independent) and passes the whole `gleipnir-tls` suite there.
 - The native memory of a closed `io_uring` channel is released when its last in-flight operation has
   completed, not when the channel closes.
 
